@@ -1,0 +1,4 @@
+@import "@one/ui/styles.css";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;

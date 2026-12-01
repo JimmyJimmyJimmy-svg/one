@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""delegate <child-slug> "<title>"  — task text on stdin.
+
+Hands a self-contained task to one of YOUR child roles (the coordinator may delegate to
+any role). It runs after your current turn ends; when every task you delegated this
+turn is finished, you are resumed in this same conversation with all their replies.
+`delegate --list` shows the roles you can delegate to.
+"""
+import json, os, re, sys, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+ORG = Path(os.environ.get("BOX_ORG", "/home/swarm/team"))
+MAX_ROUNDS = int(os.environ.get("BOX_MAX_ROUNDS", "25"))
+
+
+def die(msg):
+    print(f"delegate: {msg}", file=sys.stderr); sys.exit(2)
+
+
+def roles():
+    out = {}
+    for d in (ORG / "roles").iterdir():
+        if (d / "CLAUDE.md").exists():
+            try:
+                meta = json.loads((d / "role.json").read_text())
+            except Exception:
+                meta = {}
+            meta.setdefault("parent", None if d.name == "coordinator" else "coordinator")
+            out[d.name] = meta
+    return out
+
+
+me = os.environ.get("BOX_ROLE")
+if not me or "BOX_WALL_ID" not in os.environ:
+    die("must be run inside a swarm task")
+rs = roles()
+allowed = sorted(s for s, m in rs.items() if s != me and s != "coordinator" and (me == "coordinator" or m.get("parent") == me))
+if len(sys.argv) >= 2 and sys.argv[1] == "--list":
+    for s in allowed:
+        print(f"{s:24} {rs[s].get('description', '')}")
+    if not allowed:
+        print("(no child roles yet — create one with spawn-subroot, or do the work yourself)")
+    sys.exit(0)
+if len(sys.argv) < 2:
+    die('usage: delegate <child-slug> "<title>"  (task on stdin) | delegate --list')
+slug, title = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "")
+if slug not in allowed:
+    die(f"'{slug}' is not one of your child roles. You can delegate to: {', '.join(allowed) or '(none — use spawn-subroot)'}")
+rnd = int(os.environ.get("BOX_ROUND", "0")) + 1
+if rnd > MAX_ROUNDS:
+    die(f"this task has already used {MAX_ROUNDS} delegation rounds; finish with what you have and explain what is left")
+task = sys.stdin.read().strip()
+if not task:
+    die("empty task on stdin")
+parent = os.environ["BOX_WALL_ID"]
+wid = f"{parent}.c{rnd}-{uuid.uuid4().hex[:4]}.{slug}"
+if len(wid) > 240:
+    die("delegation chain too deep for ids; do this part yourself")
+ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+wall = {"id": wid, "source": me, "target": slug, "type": "delegation", "status": "PENDING",
+        "request_id": os.environ["BOX_REQUEST_ID"], "parent": parent, "round": 0, "phase": "start", "attempts": 0,
+        "created_at": ts, "payload": {"title": title[:140], "message": task[:100_000], "attachments": []}}
+d = ORG / "walls" / f"{me}-to-{slug}"
+d.mkdir(parents=True, exist_ok=True)
+tmp = d / f".{wid}.tmp"
+tmp.write_text(json.dumps(wall, indent=2))
+os.replace(tmp, d / f"{wid}.json")
+print(f"delegated to {slug}. It starts when your turn ends; you will be resumed with every delegated result.")

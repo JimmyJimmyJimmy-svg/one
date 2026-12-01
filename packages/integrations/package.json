@@ -1,0 +1,14 @@
+{
+  "name": "@one/integrations",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": { ".": "./src/index.tsx" },
+  "dependencies": {
+    "@one/contract": "workspace:*",
+    "@one/core": "workspace:*",
+    "@one/ui": "workspace:*"
+  },
+  "peerDependencies": { "react": "^19.0.0", "next": "^15.5.0" }
+}

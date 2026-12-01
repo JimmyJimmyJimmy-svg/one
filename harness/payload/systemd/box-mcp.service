@@ -1,0 +1,25 @@
+[Unit]
+Description=seedling operator MCP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=boxmcp
+Group=boxshare
+EnvironmentFile=/etc/box/mcp.env
+WorkingDirectory=/opt/box/box-mcp
+ExecStart=/usr/local/bin/node /opt/box/box-mcp/src/server.js
+UMask=0007
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/box/inbox /srv/box/requests /srv/box/uploads /srv/box/state /srv/box/credentials /var/lib/box-mcp
+ReadOnlyPaths=/srv/box/outputs /var/lib/box-credit
+InaccessiblePaths=/var/lib/box-keyproxy /etc/box/keyproxy.env
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

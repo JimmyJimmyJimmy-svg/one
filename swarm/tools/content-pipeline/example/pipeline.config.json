@@ -1,0 +1,7 @@
+{
+ "_note": "Synthetic example config. Every key is optional; missing keys use the defaults in gates/lib.mjs.",
+ "ourProductId": "one",
+ "ownSiteHosts": ["www.example.com"],
+ "maskTerms": ["crm", "invoicing", "invoice"],
+ "notPublishedFactId": null
+}

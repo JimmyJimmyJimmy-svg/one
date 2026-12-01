@@ -1,0 +1,22 @@
+# One web server. Rendered by selfhost/install.sh (placeholders @...@ are filled in).
+[Unit]
+Description=One business workspace (web server)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+@USER_LINE@
+WorkingDirectory=@ONE_REPO@/apps/web
+EnvironmentFile=@ENV_FILE@
+Environment=ONE_ENV_FILE=@ENV_FILE@
+Environment=PATH=@PATH@
+ExecStart=@SELFHOST_DIR@/run-server.sh
+Restart=always
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=20
+@HARDENING@
+
+[Install]
+WantedBy=@WANTED_BY@

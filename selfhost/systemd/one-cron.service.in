@@ -1,0 +1,14 @@
+# One scheduler tick (jobs, scheduled tasks, event deliveries). Started by one-cron.timer.
+[Unit]
+Description=One scheduler tick
+After=one.service
+
+[Service]
+Type=oneshot
+@USER_LINE@
+EnvironmentFile=@ENV_FILE@
+Environment=ONE_ENV_FILE=@ENV_FILE@
+Environment=PATH=@PATH@
+ExecStart=@SELFHOST_DIR@/cron-tick.sh
+TimeoutStartSec=90
+@HARDENING@

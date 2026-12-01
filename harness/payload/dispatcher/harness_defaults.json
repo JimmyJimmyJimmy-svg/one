@@ -1,0 +1,1 @@
+{"arm": "reference", "width_cap": 8, "floor": {"unit_min": 5, "total_min": 15}, "context_window_tokens": 200000, "context_trigger_share": 0.5, "return_budget_bytes": 8000, "standing_share_warn": 0.1}

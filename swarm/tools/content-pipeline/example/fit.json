@@ -1,0 +1,12 @@
+{
+ "_note": "Synthetic example. Each fit and defer is a judgment with its reason, checked by the reviewer.",
+ "categories": {
+  "crm": {"fit": 1.0, "reason": "FULL: contacts, deals and pipeline are in the facts sheet", "group": "sales"},
+  "invoicing": {"fit": 1.0, "reason": "FULL: invoices and payments recorded", "group": "operations"},
+  "payroll": {"fit": 0.2, "reason": "records only: no tax calculation or payments", "group": "operations"}
+ },
+ "defer": {"free-payroll-software": "the product records payroll only; a page for this search would mislead. Revisit if payroll runs."},
+ "merge": {"free-invoice-generator": "free-invoice-software"},
+ "always_link": ["/how-free-works"],
+ "tiers": {"A": 0.1, "B": 0.03}
+}

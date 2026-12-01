@@ -1,0 +1,8 @@
+[Unit]
+Description=seedling activity fingerprint (counts only)
+
+[Service]
+Type=oneshot
+User=swarm
+EnvironmentFile=/etc/box/fingerprint.env
+ExecStart=/usr/bin/python3 /opt/box/fingerprint/box_fingerprint.py

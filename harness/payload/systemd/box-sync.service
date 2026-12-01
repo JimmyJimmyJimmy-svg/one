@@ -1,0 +1,10 @@
+[Unit]
+Description=seedling: push outputs to the operator's GitHub repo
+
+[Service]
+Type=oneshot
+User=boxsync
+Group=boxshare
+UMask=0002
+ExecStart=/opt/box/sync/sync_outputs.sh
+NoNewPrivileges=yes

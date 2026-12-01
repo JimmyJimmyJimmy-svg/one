@@ -1,0 +1,30 @@
+{
+  "name": "@one/web",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "next dev -p 3177 -H 127.0.0.1",
+    "build": "next build",
+    "start": "next start -p 3177"
+  },
+  "dependencies": {
+    "@one/contract": "workspace:*",
+    "@one/core": "workspace:*",
+    "@one/ui": "workspace:*",
+    "@one/crm": "workspace:*",
+    "@one/erp": "workspace:*",
+    "@one/marketing": "workspace:*",
+    "@one/messaging": "workspace:*",
+    "@one/integrations": "workspace:*",
+    "next": "15.5.29",
+    "react": "19.1.10",
+    "react-dom": "19.1.10",
+    "postgres": "^3.4.9"
+  },
+  "devDependencies": {
+    "tailwindcss": "^3.4.17",
+    "postcss": "^8.5.0",
+    "autoprefixer": "^10.4.20"
+  }
+}

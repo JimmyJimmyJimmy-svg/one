@@ -1,0 +1,10 @@
+[Unit]
+Description=seedling standing rule files: keep them root-owned and read-only to the swarm
+# the swarm can trigger the path unit at will: bound the starts (the 1-minute timer still runs)
+StartLimitIntervalSec=60
+StartLimitBurst=30
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/box/dispatcher/standing-seal --org /home/swarm/team --home /home/swarm --home-template /opt/box/dispatcher/harness_files/home
+Nice=10

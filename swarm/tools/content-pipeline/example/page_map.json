@@ -1,0 +1,136 @@
+[
+ {
+  "intent_id": "free-crm",
+  "category_id": "crm",
+  "group": "sales",
+  "page_type": "landing",
+  "slug": "/free-crm",
+  "primary": "free crm",
+  "secondary": [
+   "best free crm"
+  ],
+  "D": 1.0,
+  "winnability": "med",
+  "F": 1.0,
+  "F_reason": "FULL: contacts, deals and pipeline are in the facts sheet",
+  "score": 0.6,
+  "status": "BUILD",
+  "reason": "",
+  "competitors": [
+   "AlphaCRM",
+   "BetaCRM",
+   "GammaDesk"
+  ],
+  "paa": [
+   "Is there a truly free CRM?",
+   "What does a free CRM leave out?"
+  ],
+  "links": [
+   "/",
+   "/alternatives/alphacrm-alternatives",
+   "/how-free-works"
+  ],
+  "tier": "A"
+ },
+ {
+  "intent_id": "free-invoice-software",
+  "category_id": "invoicing",
+  "group": "operations",
+  "page_type": "landing",
+  "slug": "/free-invoice-software",
+  "primary": "free invoice software",
+  "secondary": [],
+  "D": 0.4,
+  "winnability": "high",
+  "F": 1.0,
+  "F_reason": "FULL: invoices and payments recorded",
+  "score": 0.4,
+  "status": "BUILD",
+  "reason": "",
+  "competitors": [
+   "BillBright",
+   "LedgerLeaf"
+  ],
+  "paa": [],
+  "links": [
+   "/",
+   "/how-free-works"
+  ],
+  "tier": "A"
+ },
+ {
+  "intent_id": "alphacrm-alternatives",
+  "category_id": "crm",
+  "group": "sales",
+  "page_type": "alternatives",
+  "slug": "/alternatives/alphacrm-alternatives",
+  "primary": "alphacrm alternatives",
+  "secondary": [],
+  "D": 0.05,
+  "winnability": "low",
+  "F": 1.0,
+  "F_reason": "FULL: contacts, deals and pipeline are in the facts sheet",
+  "score": 0.015,
+  "status": "BUILD",
+  "reason": "",
+  "competitors": [
+   "BetaCRM",
+   "GammaDesk"
+  ],
+  "paa": [],
+  "links": [
+   "/",
+   "/free-crm",
+   "/how-free-works"
+  ],
+  "tier": "C"
+ },
+ {
+  "intent_id": "free-invoice-generator",
+  "category_id": "invoicing",
+  "group": "operations",
+  "page_type": "landing",
+  "slug": "/free-invoice-generator",
+  "primary": "free invoice generator",
+  "secondary": [],
+  "D": 0.3,
+  "winnability": "low",
+  "F": 1.0,
+  "F_reason": "FULL: invoices and payments recorded",
+  "score": 0.09,
+  "status": "MERGE",
+  "reason": "merged into free-invoice-software",
+  "competitors": [],
+  "paa": [],
+  "links": [
+   "/",
+   "/free-invoice-software",
+   "/how-free-works"
+  ],
+  "tier": "-"
+ },
+ {
+  "intent_id": "free-payroll-software",
+  "category_id": "payroll",
+  "group": "operations",
+  "page_type": "landing",
+  "slug": "/free-payroll-software",
+  "primary": "free payroll software",
+  "secondary": [],
+  "D": 0.2,
+  "winnability": "med",
+  "F": 0.2,
+  "F_reason": "records only: no tax calculation or payments",
+  "score": 0.024,
+  "status": "DEFER",
+  "reason": "the product records payroll only; a page for this search would mislead. Revisit if payroll runs.",
+  "competitors": [],
+  "paa": [],
+  "links": [
+   "/",
+   "/free-invoice-software",
+   "/how-free-works"
+  ],
+  "tier": "-"
+ }
+]

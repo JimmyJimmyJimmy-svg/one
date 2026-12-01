@@ -1,0 +1,16 @@
+{
+ "_note": "Synthetic example. Invented intents and products; demand ratios are made up. Replace with your own research.",
+ "intents": [
+  {"intent_id": "free-crm", "category_id": "crm", "page_type": "landing", "primary_keyword": "free crm",
+   "secondary": ["best free crm"], "demand_ratio": 1.0, "winnability": "med",
+   "competitors_in_serp": ["AlphaCRM", "BetaCRM", "GammaDesk"], "paa": ["Is there a truly free CRM?", "What does a free CRM leave out?"]},
+  {"intent_id": "free-invoice-software", "category_id": "invoicing", "page_type": "landing", "primary_keyword": "free invoice software",
+   "secondary": [], "demand_ratio": 0.4, "winnability": "high", "competitors_in_serp": ["BillBright", "LedgerLeaf"], "paa": []},
+  {"intent_id": "alphacrm-alternatives", "category_id": "crm", "page_type": "alternatives", "primary_keyword": "alphacrm alternatives",
+   "secondary": [], "demand_ratio": 0.05, "winnability": "low", "competitors_in_serp": ["BetaCRM", "GammaDesk"], "paa": []},
+  {"intent_id": "free-invoice-generator", "category_id": "invoicing", "page_type": "landing", "primary_keyword": "free invoice generator",
+   "secondary": [], "demand_ratio": 0.3, "winnability": "low", "competitors_in_serp": [], "paa": []},
+  {"intent_id": "free-payroll-software", "category_id": "payroll", "page_type": "landing", "primary_keyword": "free payroll software",
+   "secondary": [], "demand_ratio": 0.2, "winnability": "med", "competitors_in_serp": [], "paa": []}
+ ]
+}

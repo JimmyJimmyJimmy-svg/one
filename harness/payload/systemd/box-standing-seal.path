@@ -1,0 +1,13 @@
+[Unit]
+Description=seal at once when the swarm changes its home, the team folder or roles/ (for example spawn-subroot)
+
+[Path]
+PathChanged=/home/swarm
+PathChanged=/home/swarm/team
+PathChanged=/home/swarm/team/roles
+Unit=box-standing-seal.service
+TriggerLimitIntervalSec=10s
+TriggerLimitBurst=20
+
+[Install]
+WantedBy=paths.target

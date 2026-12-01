@@ -1,0 +1,10 @@
+[Unit]
+Description=seal new roles (spawn-subroot) and re-check the standing rule files every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

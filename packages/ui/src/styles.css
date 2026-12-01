@@ -1,0 +1,101 @@
+/* @one/ui design tokens ("Daylight"). Import once in the app's global CSS before the Tailwind directives.
+   Values are RGB triplets, used as rgb(var(--one-x) / alpha).
+   Token names may be shared with a product website that reuses this theme: keep them stable. Not layered on purpose: this file is
+   imported before `@tailwind base`, and Tailwind v3 @layer is not available in an imported file. */
+
+@font-face {
+  font-family: "One Sans"; /* Figtree variable 400-600, Latin subset, 16.7 KB */
+  src: url("/fonts/one-sans-var.woff2") format("woff2");
+  font-weight: 400 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "One Display"; /* Bricolage Grotesque 500, Latin subset, 18.0 KB */
+  src: url("/fonts/one-display-500.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --one-bg: 233 236 239;
+  --one-surface: 255 255 255;
+  --one-subtle: 242 244 246;
+  --one-border: 225 229 233;
+  --one-control: 128 135 144; /* form control edges: >= 3:1 on surface and bg (WCAG 1.4.11) */
+  --one-fg: 20 23 26;
+  --one-muted: 75 83 92;
+  --one-faint: 91 99 109; /* >= 4.7:1 on surface, bg, subtle, accent-soft */
+  --one-accent: 10 107 99;
+  --one-accent-fg: 255 255 255;
+  --one-accent-soft: 225 242 239;
+  --one-success: 19 115 63;
+  --one-success-soft: 228 244 234;
+  --one-warning: 156 80 0;
+  --one-warning-soft: 252 240 223;
+  --one-danger: 191 29 43; /* >= 5.2:1 on danger-soft */
+  --one-danger-soft: 252 234 236;
+  --one-ink: 20 23 26;
+  --one-ink-fg: 255 255 255;
+  --one-danger-fg: 255 255 255;
+  --one-scrim: 20 23 26;
+  --one-shadow-card: 0 1px 2px rgb(20 23 26 / .05), 0 8px 24px -12px rgb(20 23 26 / .12);
+  --one-shadow-pop: 0 2px 6px rgb(20 23 26 / .06), 0 24px 48px -12px rgb(20 23 26 / .24);
+  --one-font-sans: "One Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --one-font-display: "One Display", "One Sans", ui-sans-serif, system-ui, sans-serif;
+  --one-ease: cubic-bezier(.2, .8, .2, 1);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --one-bg: 16 18 20;
+    --one-surface: 26 29 33;
+    --one-subtle: 34 38 43;
+    --one-border: 44 49 55;
+    --one-control: 110 118 128;
+    --one-fg: 236 238 240;
+    --one-muted: 174 181 189;
+    --one-faint: 146 154 164;
+    /* Dark text on light fills (accent, danger, ink) keeps >= 4.5:1 (CONTRAST.md). */
+    --one-accent: 94 211 196;
+    --one-accent-fg: 16 18 20;
+    --one-accent-soft: 18 52 48;
+    --one-success: 91 216 142;
+    --one-success-soft: 21 41 29;
+    --one-warning: 242 182 85;
+    --one-warning-soft: 45 35 18;
+    --one-danger: 255 125 134;
+    --one-danger-soft: 52 26 29;
+    --one-ink: 236 238 240;
+    --one-ink-fg: 16 18 20;
+    --one-danger-fg: 16 18 20;
+    --one-scrim: 0 0 0;
+    --one-shadow-card: 0 0 0 1px rgb(44 49 55);
+    --one-shadow-pop: 0 0 0 1px rgb(52 58 65), 0 24px 48px -12px rgb(0 0 0 / .6);
+    color-scheme: dark;
+  }
+}
+
+html, body { background: rgb(var(--one-bg)); color: rgb(var(--one-fg)); }
+body {
+  font-family: var(--one-font-sans);
+  font-size: 14px; line-height: 21px;
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: normal; /* cv11/ss01 were Inter features; Figtree has none */
+}
+/* Headings: display face at zero specificity, so any existing class still wins on size/colour/weight. */
+:where(h1, h2) { font-family: var(--one-font-display); font-weight: 500; letter-spacing: -0.01em; font-synthesis: none; }
+:where(h1) { letter-spacing: -0.025em; }
+.tabular-nums, :where(td, th) { font-variant-numeric: tabular-nums; }
+
+:focus-visible { outline: 2px solid rgb(var(--one-accent)); outline-offset: 2px; }
+
+@keyframes one-nav-progress { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+/* Overlay entrance (was 120ms / 4px) */
+@keyframes one-fade-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes one-skeleton { from { opacity: .6; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+  [data-testid="nav-pending"] > div { animation: none; width: 100%; opacity: .6; }
+}

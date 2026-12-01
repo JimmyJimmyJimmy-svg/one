@@ -1,0 +1,25 @@
+{
+  "about": "Commands a role may run in a headless run without asking. One source for every CLI: run-role.sh renders it into each CLI's own format at start-up (render_permissions.py). A pattern matches a command that equals it or starts with it followed by a space. Deny wins over allow. {ONE_TEAM} is replaced with the team folder's absolute path. A command matched by nothing is refused (Claude Code, Gemini CLI, OpenCode) or, on Codex, runs inside its sandbox (no network, writes only in the checkout).",
+  "deny": [
+    "git push", "git remote", "git config", "git -c", "git -C", "git --git-dir", "git --work-tree",
+    "git switch", "git checkout", "git stash", "git reset", "git rebase", "git merge", "git tag", "git clean",
+    "pnpm publish", "npm publish", "pnpm dev", "npm run dev",
+    "gh", "vercel", "sudo", "ssh", "scp", "curl", "wget"
+  ],
+  "sets": {
+    "read": ["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff", "sort", "uniq", "jq", "pwd", "date", "sed -n"],
+    "git-read": ["git status", "git diff", "git log", "git show", "git branch --show-current", "git rev-parse",
+                 "git ls-files", "git blame", "git grep", "git merge-base"],
+    "git-write": ["git add", "git commit", "git restore", "git mv", "git rm", "mkdir", "mv"],
+    "build": ["pnpm", "npx pnpm", "npx playwright", "npx tsc", "node", "python3", "{ONE_TEAM}/tools/devslot/devslot.sh"],
+    "wake-gate-check": ["{ONE_TEAM}/tools/wake-gate/wake_gate.sh --dry-run"],
+    "content-pipeline": ["{ONE_TEAM}/tools/content-pipeline/run_all.sh"]
+  },
+  "roles": {
+    "coordinator": ["read", "git-read", "build", "wake-gate-check", "mkdir", "mv"],
+    "reviewer": ["read", "git-read", "build", "mkdir", "mv"],
+    "content": ["read", "git-read", "git-write", "build", "content-pipeline"],
+    "site": ["read", "git-read", "git-write", "build", "content-pipeline"],
+    "*": ["read", "git-read", "git-write", "build"]
+  }
+}

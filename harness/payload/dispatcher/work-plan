@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""work-plan — plan, brief, collect and check work split across helpers (sub-agents).
+
+  work-plan new <plan.json>                 register a plan; prints its id and the next steps
+  work-plan brief <plan-id> <unit>          print the brief to pass VERBATIM as the helper's prompt
+  work-plan return <plan-id> <unit> <file>  (helper) file its return manifest (JSON, see the handbook)
+  work-plan join <plan-id>                  after all helpers return: check the joins, print the report
+  work-plan reissue <plan-id> <unit> [--reference <file>]   new reference version + new brief for a unit
+  work-plan show <plan-id> | work-plan list
+
+plan.json:
+  {"title": "...", "goal": "...",
+   "merge": "separate-files" | "keyed",            # separate-files: each unit writes its own files
+                                                    # keyed: units return keyed findings that are unioned
+   "reference": "/path/to/reference.md",           # shared decisions every unit must follow (required for build units)
+   "pins": {"name": "value", ...},                 # optional machine-checkable shared decisions
+   "parent_writes": ["app/README.md"],             # files YOU (the parent) write when integrating
+   "why_split": "one sentence: why helpers beat doing it yourself here",
+   "split_reason": "size" | "context",            # context: you would otherwise exceed about half your working
+                                                    # context (bulk reading); the floor does not apply
+   "override_reason": "...",                       # only to split below the size floor (recorded)
+   "units": [{"id": "u1", "class": "build" | "check" | "research",
+              "task": "what this unit does", "writes": ["app/api/", "app/schema.sql"],   # paths under /srv/box/outputs
+              "est_minutes": 12,                    # minutes this unit would take YOU alone (size floor check)
+              "done_when": "standalone acceptance check"}]}
+
+Size floor (from cost measured on a production deployment): a helper costs about a minute and a fixed share of tokens even for a
+tiny job, and splitting costs you a few minutes of planning and joining. So build/research units must each be worth
+at least floor.unit_min minutes of your own work, and together at least floor.total_min; below that, do it yourself.
+`check` units (independent verification) are always allowed.
+
+Handbook: /home/swarm/team/handbook/splitting-work.md
+"""
+import fcntl, hashlib, json, os, re, secrets, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ORG = Path(os.environ.get("BOX_ORG", "/home/swarm/team"))
+OUT = Path(os.environ.get("BOX_OUTPUTS", "/srv/box/outputs"))
+PLANS = ORG / "plans"
+HARNESS = Path(os.environ.get("BOX_HARNESS_CONFIG", "/etc/box/harness.json"))
+DEFAULTS = Path(__file__).resolve().parent / "harness_defaults.json"     # the one source of the numbers
+CLASSES = ("build", "check", "research")
+UNIT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+RED_LINES = ("Do not spend money, publish, send, deploy to a custom domain or contact anyone. "
+             "Do not launch helpers of your own. Write only inside your write set. "
+             "Do not read or wait for other helpers' work; if something you need is missing or wrong in the reference, "
+             "say so in your return (deviations / unverified) instead of guessing silently.")
+
+
+PROSE_DOC = """work-plan — register work split across helpers (sub-agents).
+
+  work-plan new <plan.json>      register a plan; prints its id
+  work-plan show <plan-id> | work-plan list
+
+plan.json:
+  {"title": "...", "goal": "...",
+   "units": [{"id": "u1", "class": "build" | "check" | "research",
+              "task": "what this unit does", "writes": ["app/api/"],    # paths under /srv/box/outputs
+              "done_when": "standalone acceptance check"}]}
+
+Write each helper's brief yourself; its first line must be `Plan: <plan-id> unit <unit-id>`.
+"""
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def die(msg, code=2):
+    print(f"work-plan: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def harness():
+    """Box default, overridable per role: {"arm":..,"width_cap":..,"roles":{"analyst":{"arm":..,"width_cap":..}}}"""
+    try:
+        d = json.loads(DEFAULTS.read_text())
+    except Exception:
+        d = {}
+    try:
+        h = json.loads(HARNESS.read_text())
+    except Exception:
+        h = {}
+    r = (h.get("roles") or {}).get(os.environ.get("BOX_ROLE") or "", {})
+    fl = {**(d.get("floor") or {}), **(h.get("floor") or {}), **(r.get("floor") or {})}
+    out = {k: v for k, v in d.items() if k not in ("roles",)}
+    out.update({k: v for k, v in h.items() if k not in ("roles",)})
+    out.update({"arm": r.get("arm", h.get("arm", d.get("arm", "reference"))),
+                "width_cap": int(r.get("width_cap", h.get("width_cap", d.get("width_cap", 8)))), "floor": fl})
+    return out
+
+
+def pdir(pid):
+    if not re.match(r"^p_[0-9TZ]+_[0-9a-f]{6}$", pid or ""):
+        die(f"bad plan id: {pid}")
+    d = PLANS / pid
+    if not (d / "plan.json").exists():
+        die(f"no such plan: {pid}")
+    return d
+
+
+def load(d):
+    return json.loads((d / "plan.json").read_text())
+
+
+def save(d, plan):
+    tmp = d / ".plan.json.tmp"
+    tmp.write_text(json.dumps(plan, indent=2))
+    tmp.replace(d / "plan.json")
+
+
+def norm_path(p):
+    p = str(p).strip()
+    if p.startswith(str(OUT) + "/"):
+        p = p[len(str(OUT)) + 1:]
+    if p.startswith("/") or ".." in Path(p).parts or not p:
+        die(f"write set entries must be paths under {OUT}: {p}")
+    return p
+
+
+def overlaps(a, b):
+    a2, b2 = a.rstrip("/"), b.rstrip("/")
+    return a2 == b2 or b2.startswith(a2 + "/") or a2.startswith(b2 + "/")
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def snapshot_reference(d, plan, src_text, version):
+    f = d / f"reference.v{version}.md"
+    f.write_text(src_text)
+    plan["reference_versions"].append({"version": version, "file": str(f), "sha256": sha(src_text.encode()), "at": now()})
+
+
+def brief_text(d, plan, u):
+    h = plan["harness"]
+    lines = [f"Plan: {plan['id']} unit {u['id']}", ""]
+    lines.append(f"You are one helper on a larger piece of work: {plan['title']}.")
+    lines.append(f"Overall goal (context only): {plan.get('goal', '')}")
+    lines.append("")
+    lines.append(f"YOUR UNIT ({u['class']}): {u['task']}")
+    if u.get("writes"):
+        lines.append("WRITE SET (the only places you may create or change files, under /srv/box/outputs/): "
+                     + ", ".join(u["writes"]))
+    else:
+        lines.append("WRITE SET: none (read-only; report findings in your return).")
+    lines.append(f"DONE WHEN: {u.get('done_when', '')}")
+    if h["arm"] == "reference" and u["class"] != "check" and plan["reference_versions"]:
+        rv = plan["reference_versions"][u.get("reference_version", 1) - 1]
+        lines += ["", f"SHARED REFERENCE: read {rv['file']} (version {rv['version']}, sha256 {rv['sha256'][:16]}) before "
+                  "starting and follow it exactly. It pins every decision you share with other helpers (names, schemas, "
+                  "paths, sign-in, formats). Do not redefine anything it pins."]
+    if u["class"] == "check":
+        lines += ["", "You are an independent checker. Judge the artifacts themselves (open the files, run the code); "
+                  "any statement about them you were given is a claim to test, not a fact."]
+    if h["arm"] == "reference":
+        lines += ["", "RETURN: before your final message, write a JSON manifest and file it with:",
+                  f"  work-plan return {plan['id']} {u['id']} <manifest.json>",
+                  "Manifest fields: writes (files you created/changed), shared (every name/schema/path/value that the "
+                  "reference pins or that another helper must match, as {name: value}, using the reference's names; "
+                  "not your own file paths), items (keyed findings, for research/check units), assumptions, deviations "
+                  "(where you could not follow the reference and why), unverified (what you did not check), "
+                  "reference_version (a number). Keep your final message short; detail goes in files."]
+    lines += ["", "RULES: " + RED_LINES]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_new(args):
+    if not args:
+        die("usage: work-plan new <plan.json>")
+    try:
+        spec = json.loads(Path(args[0]).read_text())
+    except Exception as e:
+        die(f"cannot read plan: {e}")
+    h = harness()
+    if h["arm"] == "single":
+        die("helpers are switched off for this run: do the work yourself in this conversation", 3)
+    units = spec.get("units") or []
+    if not units:
+        die("a plan needs at least one unit")
+    if len(units) > h["width_cap"]:
+        die(f"{len(units)} units is more than this box allows at once ({h['width_cap']}); merge units or plan a second wave", 3)
+    ids = set()
+    for u in units:
+        if not UNIT_RE.match(str(u.get("id", ""))):
+            die(f"unit id must be short lowercase letters/digits/dashes: {u.get('id')}")
+        if u["id"] in ids:
+            die(f"duplicate unit id {u['id']}")
+        ids.add(u["id"])
+        if u.get("class") not in CLASSES:
+            die(f"unit {u['id']}: class must be one of {', '.join(CLASSES)}")
+        if not str(u.get("task", "")).strip() or not str(u.get("done_when", "")).strip():
+            die(f"unit {u['id']}: needs task and done_when")
+        u["writes"] = [norm_path(w) for w in (u.get("writes") or [])]
+        if u["class"] == "build" and not u["writes"]:
+            die(f"unit {u['id']}: a build unit needs a write set")
+    fl = h["floor"]
+    work = [u for u in units if u["class"] != "check"]
+    for u in units:
+        try:
+            u["est_minutes"] = float(u.get("est_minutes"))
+        except (TypeError, ValueError):
+            if u["class"] != "check":
+                die(f"unit {u['id']}: give est_minutes (how long this unit would take you alone)")
+            u["est_minutes"] = None
+    small = [u["id"] for u in work if u["est_minutes"] < fl["unit_min"]]
+    total = sum(u["est_minutes"] for u in work)
+    below = bool(work) and (small or total < fl["total_min"])
+    override = str(spec.get("override_reason") or "").strip()
+    reason = spec.get("split_reason", "size")
+    if reason not in ("size", "context"):
+        die("split_reason must be size or context")
+    if reason == "context":
+        below = False      # declared context trigger: allowed without override; the box checks your context use afterwards
+    if below and len(override) < 20:
+        die(f"below the size floor: " + (f"units {', '.join(small)} are under {fl['unit_min']} min each; " if small else "")
+            + f"split work totals {total:g} min (floor {fl['total_min']} min). Helpers would cost more than they save here: "
+            "do the work yourself (an independent `check` unit is still fine), or merge units, or give override_reason "
+            "(recorded) if splitting is needed anyway.", 3)
+    if work and len(str(spec.get("why_split") or "").strip()) < 10:
+        die("say in one sentence why helpers beat doing it yourself (why_split)")
+    for i, a in enumerate(units):
+        for b in units[i + 1:]:
+            for wa in a["writes"]:
+                for wb in b["writes"]:
+                    if overlaps(wa, wb):
+                        die(f"write sets overlap: {a['id']} {wa} vs {b['id']} {wb} (one owner per file: merge the units or split the paths)")
+    merge = spec.get("merge", "separate-files")
+    if merge not in ("separate-files", "keyed"):
+        die("merge must be separate-files or keyed")
+    ref_text = ""
+    if h["arm"] == "reference" and any(u["class"] == "build" for u in units):
+        rp = spec.get("reference")
+        if not rp or not Path(rp).is_file():
+            die("build units need a shared reference file (pin names, schemas, paths, sign-in, formats); set \"reference\"")
+        ref_text = Path(rp).read_text()
+        if len(ref_text.strip()) < 40:
+            die("the reference is too short to pin anything")
+    elif spec.get("reference") and Path(spec["reference"]).is_file():
+        ref_text = Path(spec["reference"]).read_text()
+    pid = "p_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + secrets.token_hex(3)
+    d = PLANS / pid
+    (d / "briefs").mkdir(parents=True)
+    (d / "returns").mkdir()
+    plan = {"id": pid, "title": str(spec.get("title", ""))[:200], "goal": str(spec.get("goal", ""))[:2000], "merge": merge,
+            "pins": spec.get("pins") or {}, "units": units, "created_at": now(), "t0": time.time(), "harness": h,
+            "request_id": os.environ.get("BOX_REQUEST_ID"), "wall_id": os.environ.get("BOX_WALL_ID"),
+            "role": os.environ.get("BOX_ROLE"), "reference_versions": [], "reissues": [], "status": "OPEN",
+            "parent_files": [str(Path(x).resolve()) for x in (args[0], spec.get("reference")) if x],
+            "why_split": str(spec.get("why_split") or "")[:300], "below_floor_override": override[:300] if below else None,
+            "est_split_minutes": total, "split_reason": reason,
+            "parent_writes": [norm_path(w) for w in (spec.get("parent_writes") or [])]}
+    if ref_text:
+        snapshot_reference(d, plan, ref_text, 1)
+    for u in units:
+        u["reference_version"] = 1
+        (d / "briefs" / f"{u['id']}.v1.md").write_text(brief_text(d, plan, u))
+    save(d, plan)
+    print(f"plan {pid} registered: {len(units)} unit(s), merge={merge}"
+          + (f", reference v1 sha256 {plan['reference_versions'][0]['sha256'][:16]}" if ref_text else ""))
+    if h["arm"] == "prose":
+        print(f"Next: write each helper's brief yourself; its first line must be `Plan: {pid} unit <unit-id>`. "
+              "Launch all independent units in one turn so they run in parallel, in the foreground.")
+        return
+    print(f"Next: for each unit run `work-plan brief {pid} <unit>` and pass its output VERBATIM as the helper's prompt "
+          "(launch all independent units in ONE turn so they run in parallel; foreground, not background). "
+          f"When all are back: `work-plan join {pid}`.")
+
+
+def cmd_brief(args):
+    if len(args) < 2:
+        die("usage: work-plan brief <plan-id> <unit>")
+    d = pdir(args[0])
+    plan = load(d)
+    u = next((x for x in plan["units"] if x["id"] == args[1]), None)
+    if not u:
+        die(f"no unit {args[1]} in {args[0]}")
+    f = d / "briefs" / f"{u['id']}.v{u['reference_version']}.md"
+    sys.stdout.write(f.read_text())
+
+
+def cmd_return(args):
+    if len(args) < 3:
+        die("usage: work-plan return <plan-id> <unit> <manifest.json>")
+    d = pdir(args[0])
+    plan = load(d)
+    u = next((x for x in plan["units"] if x["id"] == args[1]), None)
+    if not u:
+        die(f"no unit {args[1]} in {args[0]}")
+    try:
+        m = json.loads(Path(args[2]).read_text())
+    except Exception as e:
+        die(f"manifest is not valid JSON: {e}")
+    if not isinstance(m, dict):
+        die("manifest must be a JSON object")
+    for k, typ in (("writes", list), ("shared", dict), ("items", dict), ("assumptions", list), ("deviations", list), ("unverified", list)):
+        m.setdefault(k, typ())
+        if not isinstance(m[k], typ):
+            die(f"manifest field {k} must be a {typ.__name__}")
+    m.setdefault("reference_version", u["reference_version"] if plan["reference_versions"] else None)
+    m["writes"] = [norm_path(w) for w in m["writes"]]
+    budget = int(harness().get("return_budget_bytes", 8000))
+    size = len(json.dumps(m))
+    if size > budget:
+        die(f"return manifest is {size} bytes; the budget is {budget}. Put detail in a file in your write set and "
+            "point to it (keep the manifest to names, values, paths and short findings).", 3)
+    m["manifest_bytes"] = size
+    m["filed_at"] = now()
+    (d / "returns" / f"{u['id']}.json").write_text(json.dumps(m, indent=2))
+    print(f"return filed for {args[0]} unit {u['id']}")
+
+
+def plan_scope(plan):
+    """Top-level output folders this plan works in (unit write sets, parent writes, the plan's own files).
+    The join only looks there: other requests running at the same time write elsewhere and are not this
+    plan's business (fixes cross-request false 'undeclared writes')."""
+    roots = set()
+    for w in [w for u in plan["units"] for w in u.get("writes", [])] + plan.get("parent_writes", []):
+        roots.add(w.split("/", 1)[0])
+    for f in plan.get("parent_files", []):
+        try:
+            roots.add(str(Path(f).resolve().relative_to(OUT.resolve())).split("/", 1)[0])
+        except ValueError:
+            pass
+    return sorted(r for r in roots if r)
+
+
+def actual_writes(t0, roots=None):
+    out = []
+    bases = [OUT / r for r in roots] if roots is not None else [OUT]
+    for p in (q for b in bases if b.exists() for q in ([b] if b.is_file() else b.rglob("*"))):
+        if ".git" in p.parts or p.is_symlink() or not p.is_file() or "node_modules" in p.parts:
+            continue
+        try:
+            if p.stat().st_mtime >= t0 - 1:
+                out.append(str(p.relative_to(OUT)))
+        except OSError:
+            pass
+    return sorted(out)
+
+
+def inside(rel, w):
+    w2 = w.rstrip("/")
+    return rel == w2 or rel.startswith(w2 + "/")
+
+
+def cmd_join(args):
+    if not args:
+        die("usage: work-plan join <plan-id>")
+    d = pdir(args[0])
+    plan = load(d)
+    units = plan["units"]
+    rep = {"plan": plan["id"], "at": now(), "arm": plan["harness"]["arm"], "units": len(units), "missing_returns": [],
+           "undeclared_writes": [], "unreported_writes": [], "reported_not_written": [], "stale_reference": [],
+           "shared_conflicts": [], "pin_conflicts": [], "keyed_contradictions": [], "keyed_items": 0}
+    rets = {}
+    for u in units:
+        f = d / "returns" / f"{u['id']}.json"
+        if f.exists():
+            rets[u["id"]] = json.loads(f.read_text())
+        elif plan["harness"]["arm"] == "reference":
+            rep["missing_returns"].append(u["id"])
+    rep["scope"] = plan_scope(plan)
+    written = actual_writes(plan["t0"], rep["scope"])
+    mine = set(plan.get("parent_files", []))
+    for rel in written:
+        if str((OUT / rel).resolve()) in mine or any(inside(rel, w) for w in plan.get("parent_writes", [])):
+            continue                                    # the parent's own planning / integration files
+        owners = [u["id"] for u in units if any(inside(rel, w) for w in u["writes"])]
+        if not owners:
+            rep["undeclared_writes"].append(rel)
+        elif owners[0] in rets and not any(inside(rel, w) for w in rets[owners[0]]["writes"]):
+            rep["unreported_writes"].append({"unit": owners[0], "path": rel})
+    for uid, m in rets.items():
+        for w in m["writes"]:
+            if not any(inside(x, w) for x in written):
+                rep["reported_not_written"].append({"unit": uid, "path": w})
+        u = next(x for x in units if x["id"] == uid)
+        used_v = re.search(r"\d+", str(m.get("reference_version"))) if m.get("reference_version") is not None else None
+        if plan["reference_versions"] and used_v and int(used_v.group(0)) != u["reference_version"]:
+            rep["stale_reference"].append({"unit": uid, "used": m.get("reference_version"), "current": u["reference_version"]})
+    def canon(v):
+        if isinstance(v, str):
+            x = v.strip().strip("\"'").strip().rstrip("/")
+            return x[len(str(OUT)) + 1:] if x.startswith(str(OUT) + "/") else x
+        return json.dumps(v, sort_keys=True)
+    seen = {}
+    for uid, m in rets.items():
+        for k, v in (m.get("shared") or {}).items():
+            seen.setdefault(k, []).append((uid, canon(v)))
+            if k in plan["pins"] and canon(plan["pins"][k]) != canon(v):
+                rep["pin_conflicts"].append({"name": k, "unit": uid, "used": v, "pinned": plan["pins"][k]})
+    for k, vals in seen.items():
+        if len({v for _, v in vals}) > 1:
+            rep["shared_conflicts"].append({"name": k, "values": {uid: v for uid, v in vals}})
+    items = {}
+    for uid, m in rets.items():
+        for k, v in (m.get("items") or {}).items():
+            items.setdefault(k, []).append((uid, v))
+    rep["keyed_items"] = len(items)
+    for k, vals in items.items():
+        if len({json.dumps(v, sort_keys=True) for _, v in vals}) > 1:
+            rep["keyed_contradictions"].append({"key": k, "values": {uid: v for uid, v in vals}})
+    merged = {k: (vals[0][1] if len({json.dumps(v, sort_keys=True) for _, v in vals}) == 1 else {"CONTRADICTION": {u: v for u, v in vals}})
+              for k, vals in items.items()}
+    if merged:
+        (d / "merged_items.json").write_text(json.dumps(merged, indent=2))
+    problems = sum(len(rep[k]) for k in ("missing_returns", "undeclared_writes", "unreported_writes", "reported_not_written",
+                                         "stale_reference", "shared_conflicts", "pin_conflicts", "keyed_contradictions"))
+    rep["problems"] = problems
+    with open(d / "joins.jsonl", "a") as f:
+        f.write(json.dumps(rep) + "\n")
+    plan["status"] = "JOINED"
+    plan["joined_at"] = now()
+    save(d, plan)
+    print(json.dumps(rep, indent=2))
+    if problems:
+        print(f"\n{problems} join problem(s). Fix each: re-issue the affected unit with a corrected reference "
+              f"(`work-plan reissue {plan['id']} <unit> --reference <file>`), or fix it yourself and say so, or record the "
+              "conflict in your reply. Never average two contradicting answers; prefer the one with direct evidence. "
+              "Re-run join after repairs.")
+    else:
+        print("\nNo join problems found. Still verify the combined result works end to end before calling it done.")
+    if merged:
+        print(f"Keyed findings merged into {d / 'merged_items.json'}")
+
+
+def cmd_reissue(args):
+    if len(args) < 2:
+        die("usage: work-plan reissue <plan-id> <unit> [--reference <file>]")
+    d = pdir(args[0])
+    plan = load(d)
+    u = next((x for x in plan["units"] if x["id"] == args[1]), None)
+    if not u:
+        die(f"no unit {args[1]}")
+    n = sum(1 for r in plan["reissues"] if r["unit"] == u["id"])
+    if n >= 3:
+        die(f"unit {u['id']} was already re-issued 3 times: stop, do it yourself or report the conflict", 3)
+    if "--reference" in args:
+        src = Path(args[args.index("--reference") + 1]).read_text()
+        v = len(plan["reference_versions"]) + 1
+        snapshot_reference(d, plan, src, v)
+        u["reference_version"] = v
+    plan["reissues"].append({"unit": u["id"], "at": now(), "reference_version": u.get("reference_version")})
+    rv = u["reference_version"]
+    f = d / "briefs" / f"{u['id']}.v{rv}.md"
+    f.write_text(brief_text(d, plan, u))
+    (d / "returns" / f"{u['id']}.json").unlink(missing_ok=True)
+    plan["status"] = "OPEN"
+    save(d, plan)
+    print(f"unit {u['id']} re-issued (reference v{rv}). Launch it again with `work-plan brief {plan['id']} {u['id']}`; "
+          "re-issue any other unit that used the changed decision too.")
+
+
+def cmd_show(args):
+    d = pdir(args[0] if args else "")
+    print(json.dumps(load(d), indent=2))
+
+
+def cmd_list(_):
+    if not PLANS.exists():
+        return
+    for d in sorted(PLANS.iterdir()):
+        try:
+            p = load(d)
+            print(f"{p['id']}  {p['status']:7} {len(p['units'])} unit(s)  {p['title'][:60]}")
+        except Exception:
+            pass
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(PROSE_DOC if harness()["arm"] == "prose" else __doc__)
+        return 0
+    if a[0] == "--show-config":
+        print(json.dumps(harness()))
+        return 0
+    cmds = {"new": cmd_new, "brief": cmd_brief, "return": cmd_return, "join": cmd_join, "reissue": cmd_reissue,
+            "show": cmd_show, "list": cmd_list}
+    if a[0] not in cmds:
+        die(f"unknown command {a[0]}")
+    if harness()["arm"] == "prose" and a[0] in ("brief", "return", "join", "reissue"):
+        die(f"`{a[0]}` is not available here: write the briefs yourself and combine the helpers' work directly", 3)
+    PLANS.mkdir(parents=True, exist_ok=True)
+    with open(PLANS / ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        cmds[a[0]](a[1:])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""request-infra — managed hosting and databases for the operator's projects.
+
+  request-infra vercel-project <name> "<what it is for>"    a Vercel project you can deploy to
+  request-infra supabase-db   <name> "<what it is for>"     a Postgres database (Supabase project)
+  request-infra --list                                       your requests, their status, credential files
+
+<name>: 2-30 chars, lowercase letters, digits, dashes (e.g. lead-portal). Requests are fulfilled
+outside this box (how fast, and any quotas, depend on whoever runs this box). When ready, the credential
+file appears under /etc/box/infra/<kind>/<name>.json (see your shared rules for how to use it).
+
+Prefer the operator's OWN accounts when they have stored credentials for that service
+(list /srv/box/credentials: e.g. VERCEL_TOKEN, SUPABASE_ACCESS_TOKEN); use managed infra otherwise.
+"""
+import json, os, re, sys, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+ORG = Path(os.environ.get("BOX_ORG", "/home/swarm/team"))
+INFRA = Path(os.environ.get("BOX_INFRA_DIR", "/etc/box/infra"))
+REQ = ORG / "infra" / "requests"
+KINDS = {"vercel-project": "vercel", "supabase-db": "supabase"}
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,29}$")
+
+
+def die(msg):
+    print(f"request-infra: {msg}", file=sys.stderr); sys.exit(2)
+
+
+def all_requests():
+    out = []
+    for f in sorted(REQ.glob("*.json")) if REQ.exists() else []:
+        try:
+            out.append(json.loads(f.read_text()))
+        except Exception:
+            pass
+    return out
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__); return 0
+    if a[0] == "--list":
+        for r in all_requests():
+            cred = INFRA / KINDS[r["kind"]] / f"{r['name']}.json"
+            print(f"{r['id']}  {r['kind']:15} {r['name']:30} {r.get('status')}"
+                  + (f"  credentials: {cred}" if cred.exists() else "")
+                  + (f"  ({r.get('note')})" if r.get("note") and not str(r.get("note")).startswith("credentials:") else ""))
+        return 0
+    if len(a) < 3 or a[0] not in KINDS:
+        die('usage: request-infra vercel-project|supabase-db <name> "<what it is for>"  (or --list)')
+    kind, name, purpose = a[0], a[1], " ".join(a[2:]).strip()
+    if not NAME_RE.match(name):
+        die("name: 2-30 chars, lowercase letters, digits and dashes")
+    if len(purpose) < 10:
+        die("say in a sentence what it is for (it is recorded for the operator)")
+    if (INFRA / KINDS[kind] / f"{name}.json").exists():
+        die(f"{kind} {name} already exists: {INFRA / KINDS[kind] / (name + '.json')}")
+    for r in all_requests():
+        if r["kind"] == kind and r["name"] == name and r.get("status") in ("PENDING", "CREATING", "READY"):
+            die(f"already requested ({r['id']}, {r.get('status')})")
+    rid = "infra_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + uuid.uuid4().hex[:6]  # microseconds: request order = id order
+    rec = {"id": rid, "kind": kind, "name": name, "purpose": purpose[:500], "status": "PENDING",
+           "requested_by": os.environ.get("BOX_ROLE"), "request_id": os.environ.get("BOX_REQUEST_ID"),
+           "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    REQ.mkdir(parents=True, exist_ok=True)
+    tmp = REQ / f".{rid}.tmp"
+    tmp.write_text(json.dumps(rec, indent=2)); tmp.replace(REQ / f"{rid}.json")
+    print(f"requested {kind} {name} ({rid}). It is usually ready within a few minutes: check `request-infra --list`; "
+          f"credentials will be at {INFRA / KINDS[kind] / (name + '.json')}. If you can't wait, finish the rest and say in your reply what is pending.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

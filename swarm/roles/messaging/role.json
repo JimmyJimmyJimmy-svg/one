@@ -1,0 +1,1 @@
+{"slug": "messaging", "title": "Messaging", "description": "Owns the Chat module (packages/messaging): channels, direct messages, threads, mentions, reactions, files, search, presence, app update cards, and AI agents as channel members.", "parent": "coordinator"}

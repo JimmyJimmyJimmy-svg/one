@@ -1,0 +1,23 @@
+{
+  "name": "@one/marketing",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.tsx",
+    "./domain": "./src/domain/index.ts"
+  },
+  "dependencies": {
+    "@one/contract": "workspace:*",
+    "@one/core": "workspace:*",
+    "@one/ui": "workspace:*"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "next": "^15.5.0"
+  },
+  "scripts": {
+    "test": "node --test --experimental-strip-types src/domain/test/*.test.ts"
+  }
+}

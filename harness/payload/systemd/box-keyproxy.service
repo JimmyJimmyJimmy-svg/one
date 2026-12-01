@@ -1,0 +1,24 @@
+[Unit]
+Description=seedling model-key proxy (sole holder of the API key)
+After=network-online.target
+Wants=network-online.target
+Before=box-dispatcher.service
+
+[Service]
+User=boxkey
+Group=boxkey
+EnvironmentFile=/etc/box/keyproxy.env
+WorkingDirectory=/opt/box/keyproxy
+ExecStart=/usr/local/bin/node /opt/box/keyproxy/keyproxy.mjs
+UMask=0077
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/box-keyproxy /var/lib/box-credit
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

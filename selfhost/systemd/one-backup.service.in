@@ -1,0 +1,13 @@
+# One database backup (selfhost/backup.sh): dump, retention, restore test, optional off-machine copy.
+[Unit]
+Description=One database backup
+
+[Service]
+Type=oneshot
+@USER_LINE@
+EnvironmentFile=@ENV_FILE@
+Environment=ONE_ENV_FILE=@ENV_FILE@
+Environment=PATH=@PATH@
+ExecStart=@SELFHOST_DIR@/backup.sh
+TimeoutStartSec=2h
+@HARDENING@

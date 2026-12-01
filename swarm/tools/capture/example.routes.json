@@ -1,0 +1,10 @@
+{ "app": "crm", "routes": [
+  { "app": "crm", "id": "pipeline-board", "path": "/w/{ws}/crm", "states": ["populated", "empty", "loading"],
+    "note": "Module home: deal board" },
+  { "app": "crm", "id": "pipeline-board-member", "path": "/w/{ws}/crm", "states": ["populated"], "account": "member" },
+  { "app": "crm", "id": "deal-detail", "path": "/w/{ws}/crm/deals/{dealId}", "states": ["populated", "error"],
+    "from": { "page": "/w/{ws}/crm", "linkPattern": "^/w/{ws}/crm/deals/[0-9a-f-]{36}$" } },
+  { "app": "crm", "id": "deal-new-dialog", "path": "/w/{ws}/crm", "states": ["populated"],
+    "open": [ { "click": { "role": "button", "name": "New deal" } } ] },
+  { "app": "core", "id": "login", "path": "/login", "states": ["populated"], "account": "public" }
+] }

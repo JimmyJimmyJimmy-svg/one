@@ -1,0 +1,23 @@
+{
+  "name": "@one/ui",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tailwind-preset": "./tailwind-preset.cjs",
+    "./styles.css": "./src/styles.css"
+  },
+  "dependencies": {
+    "@one/contract": "workspace:*",
+    "@tailwindcss/container-queries": "0.1.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^0.460.0"
+  },
+  "peerDependencies": {
+    "next": "^15.5.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

@@ -1,0 +1,18 @@
+# seedling — public MCP endpoint. certbot --nginx adds the TLS server block.
+limit_req_zone $binary_remote_addr zone=boxmcp:10m rate=20r/s;
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __BOX_DOMAIN__;
+    client_max_body_size 25m;
+    location / {
+        limit_req zone=boxmcp burst=40 nodelay;
+        proxy_pass http://127.0.0.1:3100;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+}

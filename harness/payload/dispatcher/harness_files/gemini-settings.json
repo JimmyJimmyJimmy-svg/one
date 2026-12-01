@@ -1,0 +1,10 @@
+{
+  "general": {"enableAutoUpdate": false, "enableAutoUpdateNotification": false},
+  "privacy": {"usageStatisticsEnabled": false},
+  "telemetry": {"enabled": false, "logPrompts": false},
+  "security": {"auth": {"selectedType": "gemini-api-key"}},
+  "context": {"fileName": ["GEMINI.md"], "memoryBoundaryMarkers": [], "loadMemoryFromIncludeDirectories": false},
+  "skills": {"enabled": false},
+  "experimental": {"enableAgents": false},
+  "tools": {"exclude": ["activate_skill", "invoke_agent"]}
+}

@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""standing-seal — keep the swarm's standing rule files root-owned and read-only to the swarm (run as root).
+
+  standing-seal [--org DIR] [--home DIR]     seal: run by the installer, by box-standing-seal.path whenever the team
+                                             folder, roles/ or the swarm's home changes, and every minute by a timer
+  standing-seal edit <path> [--org DIR]      administrator edit: <path> relative to the team folder, e.g. CLAUDE.md,
+                                             handbook/design.md, roles/coordinator/CLAUDE.md
+  standing-seal check [--org DIR]            report only (exit 1 if anything is not sealed)
+  standing-seal populate --stage DIR --roles a,b [--org DIR --home DIR]
+                                             installer: write the shared rules, handbooks and the listed roles' rules
+                                             from a root-only staging folder (created if missing), then seal
+
+Sealed layout (group = the swarm user's group):
+  swarm home, team folder, roles/   root:swarm 1770  the swarm can create folders (walls/, a new role) but cannot
+                                                    rename, remove or replace anything root owns (sticky bit)
+  handbook/, roles/<slug>/          root:swarm 0750  only CLAUDE.md, role.json and NOTES.md may be in a role folder
+  CLAUDE.md, handbook/*.md,
+  roles/<slug>/{CLAUDE.md,role.json} root:swarm 0640
+  roles/<slug>/NOTES.md             swarm 0600       the role's append-only memory stays writable
+  ~/.claude/                        root:swarm 0750  settings.json root 0644; only Claude Code's state folders
+                                                    (projects/, sessions, caches) are swarm-owned
+  ~/.claude.json                    root 0644
+  placeholders                      root, empty      CLAUDE.md, CLAUDE.local.md, AGENTS.md, AGENTS.override.md,
+                                                    GEMINI.md, .mcp.json and .agents/ .gemini/ .codex/ .opencode/
+                                                    .claude/ in the home, the team folder and roles/, so the swarm
+                                                    cannot create an instruction file where a tool would read it
+Everything is done through file descriptors opened with O_NOFOLLOW, relative to the folder already opened: no link
+made by the swarm is ever followed. Anything that does not belong (a link, a hard-linked file, any other entry in a
+role folder, an instruction file) is moved into a new folder with an unpredictable name under /var/lib/box-seal/aside
+(root 0700, outside every folder the swarm can write), or deleted if it cannot be moved there.
+"""
+import argparse, hashlib, json, os, pwd, re, secrets, shutil, stat, subprocess, sys, tempfile, time
+from pathlib import Path
+
+O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+O_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+ROLE_FILES = {"CLAUDE.md": "rules", "role.json": "rules", "NOTES.md": "notes"}
+PH_FILES = ("CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", ".mcp.json", ".box-rules.md",
+            ".git")             # an empty root-owned .git: git cannot find a swarm-made repository here
+# the team folder's top level: what the dispatcher, the tools and the seal use; anything else is moved aside
+ORG_ALLOWED = {"CLAUDE.md", "handbook", "roles", "walls", "logs", "state", "plans", "infra", "fingerprints", "quarantine"}
+PH_DIRS = (".agents", ".gemini", ".codex", ".opencode", ".claude")
+# With per-run homes (the dispatcher's BOX_RUN_HOME=1) Claude Code writes nothing into ~/.claude: it stays root-owned
+# with settings.json only. No state folder is kept swarm-writable (session-env/ and shell-snapshots/ hold scripts Claude
+# Code runs before Bash commands).
+CLAUDE_STATE = ()
+HOME_DOTFILES = (".bashrc", ".profile", ".gitconfig")      # root-owned copies of the template (minimal)
+MAX_REWRITE = 8 << 20
+report: list = []
+
+
+class SealError(Exception):
+    pass
+
+
+def note(event, path, **kw):
+    report.append({"event": event, "path": str(path), **kw})
+
+
+class Sealer:
+    def __init__(self, owner_uid, gid, swarm_uid, aside, check, templates=None, stage=None, preload=(), journal=None,
+                 home_template=None, org_name=None):
+        self.uid, self.gid, self.swarm, self.check = owner_uid, gid, swarm_uid, check
+        self.aside_path, self.templates = Path(aside), Path(templates) if templates else None
+        self.stage, self.preload = (Path(stage) if stage else None), tuple(preload)
+        self.journal_path = Path(journal) if journal else self.aside_path.parent / "journal" / "edits.jsonl"
+        self.home_template = Path(home_template) if home_template else None
+        self.org_name = org_name
+        self._aside_fd = None
+
+    def journal(self, rel, content: bytes, how: str):
+        """Append (path, sha256) to the root-owned journal the dispatcher reads: only recorded content counts as an
+        administrator's edit; any other change of a rules file is reported as tampering."""
+        if self.check:
+            return
+        jp = self.journal_path
+        dfd = self.open_chain(jp.parent, create=True, trusted=True)
+        try:
+            os.fchmod(dfd, 0o755)
+            fd = os.open(jp.name, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dfd)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, self.uid):
+                    raise SealError("journal is not a root-owned regular file")
+                os.fchmod(fd, 0o644)
+                rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "path": str(rel), "how": how,
+                       "sha256": hashlib.sha256(content).hexdigest()}
+                os.write(fd, (json.dumps(rec) + "\n").encode())
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dfd)
+
+    def foreign(self, st) -> bool:
+        """Made by someone else (the swarm): only root can create a root-owned file, so this is exact on a box."""
+        return st.st_uid != self.uid
+
+    def guard(self, rel, fn, *a, **kw):
+        """Run one step; an error is reported and the pass goes on with the next entry."""
+        try:
+            return fn(*a, **kw)
+        except SealError:
+            raise
+        except Exception as e:
+            note("error", rel, why=f"{e.__class__.__name__}: {e}"[:200])
+            return None
+
+    def replace_file(self, dfd, name, rel, uid, mode, content: bytes, journal="install"):
+        """Write content as <name> in the opened folder: new file (O_EXCL, no-follow), owned, then renamed over."""
+        st = self.lst(dfd, name)
+        if st is not None and (stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)):
+            self.aside(dfd, name, rel, "a folder where a rules file belongs")
+        tname = f".{name}.seal-{secrets.token_hex(6)}"
+        fd = os.open(tname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dfd)
+        try:
+            os.write(fd, content); os.fchown(fd, uid, self.gid); os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        os.rename(tname, name, src_dir_fd=dfd, dst_dir_fd=dfd)     # replaces a link itself, never its target
+        if journal:
+            self.journal(rel, content, journal)
+            note("installed", rel)
+
+    # ---- opening without following links
+    def open_chain(self, path: Path, create=False, trusted=False) -> int:
+        """Open an absolute folder one component at a time (O_NOFOLLOW). trusted: every component must be owned by
+        the sealing owner (or root) and not writable by anyone else, unless sticky."""
+        parts = Path(path).parts
+        if not parts or parts[0] != "/":
+            raise SealError(f"not an absolute path: {path}")
+        fd = os.open("/", O_DIR)
+        try:
+            for comp in parts[1:]:
+                try:
+                    nfd = os.open(comp, O_DIR, dir_fd=fd)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    os.mkdir(comp, 0o700, dir_fd=fd)
+                    nfd = os.open(comp, O_DIR, dir_fd=fd)
+                except OSError as e:
+                    raise SealError(f"{path}: component {comp!r} is not a folder or is a link ({e.strerror})")
+                os.close(fd)
+                fd = nfd
+                if trusted:
+                    st = os.fstat(fd)
+                    if st.st_uid not in (0, self.uid) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+                        raise SealError(f"{path}: component {comp!r} can be changed by another user")
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
+    def lst(self, dfd, name):
+        try:
+            return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+
+    # ---- moving aside, never through a link
+    def aside_fd(self) -> int:
+        if self._aside_fd is None:
+            base = self.open_chain(self.aside_path, create=True, trusted=True)
+            os.fchmod(base, 0o700)
+            name = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(8)}"
+            os.mkdir(name, 0o700, dir_fd=base)
+            self._aside_fd = os.open(name, O_DIR, dir_fd=base)
+            os.close(base)
+            st = os.fstat(self._aside_fd)
+            if st.st_uid not in (0, self.uid):
+                raise SealError("aside folder not owned by the sealing user")
+        return self._aside_fd
+
+    def aside(self, dfd, name, rel, why):
+        if self.check:
+            note("would_move_aside", rel, why=why); return
+        dst = re.sub(r"[^A-Za-z0-9._-]", "_", str(rel)) + "-" + secrets.token_hex(4)
+        try:
+            os.rename(name, dst, src_dir_fd=dfd, dst_dir_fd=self.aside_fd())
+            note("moved_aside", rel, why=why, to=str(self.aside_path / "<run>" / dst))
+        except OSError:                                    # other file system, etc.: delete it, never follow it
+            st = self.lst(dfd, name)
+            if st and stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(name, dir_fd=dfd)            # fd-based, does not follow links
+            elif st:
+                os.unlink(name, dir_fd=dfd)
+            note("deleted", rel, why=why + " (could not be moved aside)")
+
+    # ---- sealing one entry through its own descriptor
+    def own_fd(self, fd, rel, uid, mode):
+        st = os.fstat(fd)
+        if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (uid, self.gid, mode):
+            note("not_sealed" if self.check else "sealed", rel, owner=st.st_uid, mode=oct(stat.S_IMODE(st.st_mode)))
+            if not self.check:
+                os.fchown(fd, uid, self.gid)
+                os.fchmod(fd, mode)
+
+    def seal_file(self, dfd, name, rel, uid, mode) -> bool:
+        st = self.lst(dfd, name)
+        if st is None:
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            self.aside(dfd, name, rel, "link, hard-linked file or not a regular file"); return False
+        try:
+            fd = os.open(name, O_FILE, dir_fd=dfd)
+        except OSError:
+            self.aside(dfd, name, rel, "could not be opened without following a link"); return False
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1 or fst.st_ino != st.st_ino:
+                os.close(fd); fd = None
+                self.aside(dfd, name, rel, "changed while being sealed"); return False
+            if uid == self.uid and self.foreign(fst) and not self.check:
+                # a file the swarm made: never adopt its inode (a descriptor it holds open would keep writing to it);
+                # copy the content into a fresh root-owned file and rename it over the old name
+                if fst.st_size > MAX_REWRITE:
+                    os.close(fd); fd = None
+                    self.aside(dfd, name, rel, "too large for a rules file"); return False
+                data = b""
+                while True:
+                    blk = os.read(fd, 1 << 20)
+                    if not blk:
+                        break
+                    data += blk
+                os.close(fd); fd = None
+                self.replace_file(dfd, name, rel, uid, mode, data, journal=None)
+                note("rewritten", rel, why="made by the swarm: fresh root-owned copy")
+                return True
+            self.own_fd(fd, rel, uid, mode)
+            return True
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def open_dir(self, dfd, name, rel, uid, mode, create=False):
+        """-> fd of the folder (owned and moded first, so the swarm can no longer rename it), or None."""
+        st = self.lst(dfd, name)
+        if st is None:
+            if not create or self.check:
+                if create:
+                    note("missing", rel)
+                return None
+            os.mkdir(name, 0o700, dir_fd=dfd)
+        elif stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            self.aside(dfd, name, rel, "link or not a folder"); return None
+        try:
+            fd = os.open(name, O_DIR, dir_fd=dfd)
+        except OSError:
+            self.aside(dfd, name, rel, "could not be opened without following a link"); return None
+        self.own_fd(fd, rel, uid, mode)
+        return fd
+
+    def create_file(self, dfd, name, rel, uid, mode, content=b""):
+        if self.check:
+            note("missing", rel); return
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dfd)
+        try:
+            os.write(fd, content)
+            os.fchown(fd, uid, self.gid)
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        note("created", rel)
+
+    def placeholders(self, dfd, label, files=PH_FILES, dirs=PH_DIRS):
+        """Empty root-owned entries for instruction names, so the swarm cannot create them here."""
+        for n in files:
+            rel = f"{label}/{n}".lstrip("/")
+            self.guard(rel, self._placeholder_file, dfd, n, rel)
+        for n in dirs:
+            rel = f"{label}/{n}".lstrip("/")
+            self.guard(rel, self._placeholder_dir, dfd, n, rel)
+
+    def _placeholder_file(self, dfd, n, rel):
+        for _ in range(3):                 # the swarm may re-create the name between our steps: try again
+            st = self.lst(dfd, n)
+            if st is not None and not (stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_uid == self.uid and st.st_nlink == 1):
+                self.aside(dfd, n, rel, "instruction file that does not belong here"); st = None
+            if st is not None:
+                self.seal_file(dfd, n, rel, self.uid, 0o444); return
+            try:
+                self.create_file(dfd, n, rel, self.uid, 0o444); return
+            except FileExistsError:
+                continue
+        note("error", rel, why="name kept being re-created")
+
+    def _placeholder_dir(self, dfd, n, rel):
+        for _ in range(3):
+            self._placeholder_dir_once(dfd, n, rel)
+            st = self.lst(dfd, n)
+            if self.check or (st is not None and stat.S_ISDIR(st.st_mode) and st.st_uid == self.uid):
+                return
+        note("error", rel, why="name kept being re-created")
+
+    def _placeholder_dir_once(self, dfd, n, rel):
+        if True:
+            st = self.lst(dfd, n)
+            if st is not None:
+                empty = False
+                if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == self.uid:
+                    try:
+                        cfd = os.open(n, O_DIR, dir_fd=dfd)
+                        empty = not os.listdir(cfd)
+                        os.close(cfd)
+                    except OSError:
+                        empty = False
+                if not empty:
+                    self.aside(dfd, n, rel, "instruction folder that does not belong here"); st = None
+            if st is None and not self.check:
+                try:
+                    os.mkdir(n, 0o555, dir_fd=dfd)
+                except FileExistsError:
+                    return
+            fd = self.open_dir(dfd, n, rel, self.uid, 0o555)
+            if fd is not None:
+                os.close(fd)
+
+    # ---- the layout
+    def seal_role(self, rfd, slug):
+        rel = f"roles/{slug}"
+        dfd = self.open_dir(rfd, slug, rel, self.uid, 0o750)
+        if dfd is None:
+            return
+        try:
+            for e in list(os.scandir(dfd)):
+                if e.name not in ROLE_FILES:              # docs/, .mcp.json, anything else: not part of a role
+                    self.aside(dfd, e.name, f"{rel}/{e.name}", "not part of a role (only CLAUDE.md, role.json, NOTES.md)")
+            for n in ("CLAUDE.md", "role.json"):
+                if not self.seal_file(dfd, n, f"{rel}/{n}", self.uid, 0o640):
+                    tpl = self.templates / slug / n if self.templates else None
+                    if tpl and tpl.is_file() and not self.lst(dfd, n):
+                        self.create_file(dfd, n, f"{rel}/{n}", self.uid, 0o640, tpl.read_bytes())
+                    elif not self.lst(dfd, n):
+                        note("missing", f"{rel}/{n}")
+            if not self.seal_file(dfd, "NOTES.md", f"{rel}/NOTES.md", self.swarm, 0o600) and not self.lst(dfd, "NOTES.md"):
+                self.create_file(dfd, "NOTES.md", f"{rel}/NOTES.md", self.swarm, 0o600,
+                                 b"# Notes (durable facts about this operator)\n\n")
+        finally:
+            os.close(dfd)
+
+    def seal_org(self, org: Path):
+        if self.stage and not self.check:            # create the team folder if needed, without following links
+            pfd = self.open_chain(org.parent)
+            try:
+                st = self.lst(pfd, org.name)
+                if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode)):
+                    self.aside(pfd, org.name, "<team folder>", "link or not a folder")
+                    st = None
+                if st is None:
+                    os.mkdir(org.name, 0o700, dir_fd=pfd)
+                tfd = os.open(org.name, O_DIR, dir_fd=pfd)
+                self.own_fd(tfd, ".", self.uid, 0o1770); os.close(tfd)
+            finally:
+                os.close(pfd)
+        ofd = self.open_chain(org)
+        try:
+            self.own_fd(ofd, ".", self.uid, 0o1770)
+            if self.stage and not self.check:
+                self.replace_file(ofd, "CLAUDE.md", "CLAUDE.md", self.uid, 0o640, (self.stage / "CLAUDE.md").read_bytes())
+                hfd0 = self.open_dir(ofd, "handbook", "handbook", self.uid, 0o750, create=True)
+                for f in sorted((self.stage / "handbook").glob("*.md")):
+                    self.replace_file(hfd0, f.name, f"handbook/{f.name}", self.uid, 0o640, f.read_bytes())
+                os.close(hfd0)
+            self.seal_file(ofd, "CLAUDE.md", "CLAUDE.md", self.uid, 0o640) or note("missing", "CLAUDE.md")
+            self.placeholders(ofd, "")
+            allowed = ORG_ALLOWED | set(PH_FILES) | set(PH_DIRS)
+            for e in list(os.scandir(ofd)):       # e.g. a planted .git repository with hooks or an fsmonitor command
+                if e.name not in allowed:
+                    self.guard(e.name, self.aside, ofd, e.name, e.name, "not part of the team folder")
+            hfd = self.open_dir(ofd, "handbook", "handbook", self.uid, 0o750)
+            if hfd is not None:
+                try:
+                    for e in list(os.scandir(hfd)):
+                        r = f"handbook/{e.name}"
+                        if e.name.endswith(".md") and not e.is_symlink():
+                            self.guard(r, self.seal_file, hfd, e.name, r, self.uid, 0o640)
+                        else:
+                            self.guard(r, self.aside, hfd, e.name, r, "not a handbook file")
+                finally:
+                    os.close(hfd)
+            rfd = self.open_dir(ofd, "roles", "roles", self.uid, 0o1770, create=True)
+            if rfd is None:
+                return
+            try:
+                if self.stage and not self.check:
+                    for slug in self.preload:
+                        src = self.stage / "roles" / slug
+                        dfd = self.open_dir(rfd, slug, f"roles/{slug}", self.uid, 0o750, create=True)
+                        if dfd is None:                 # it was a link: moved aside; make the real folder now
+                            dfd = self.open_dir(rfd, slug, f"roles/{slug}", self.uid, 0o750, create=True)
+                        try:
+                            for n in ("CLAUDE.md", "role.json"):
+                                self.replace_file(dfd, n, f"roles/{slug}/{n}", self.uid, 0o640, (src / n).read_bytes())
+                            if not self.lst(dfd, "NOTES.md") and (src / "NOTES.md").is_file():
+                                self.create_file(dfd, "NOTES.md", f"roles/{slug}/NOTES.md", self.swarm, 0o600, (src / "NOTES.md").read_bytes())
+                        finally:
+                            os.close(dfd)
+                self.placeholders(rfd, "roles", files=("CLAUDE.md", *PH_FILES))
+                skip = {"CLAUDE.md", *PH_FILES, *PH_DIRS}
+                for e in sorted(os.scandir(rfd), key=lambda x: x.name):
+                    if e.name in skip:
+                        continue
+                    if not SLUG.match(e.name):
+                        self.guard(f"roles/{e.name}", self.aside, rfd, e.name, f"roles/{e.name}", "not a role name"); continue
+                    self.guard(f"roles/{e.name}", self.seal_role, rfd, e.name)
+            finally:
+                os.close(rfd)
+        finally:
+            os.close(ofd)
+
+    def seal_home(self, home: Path):
+        """The swarm's home: root-owned (sticky), only an allow-list of entries; every other entry is moved aside.
+        Runs use a fresh per-run home (the dispatcher's BOX_RUN_HOME=1), so nothing here is written by a run."""
+        hfd = self.open_chain(home)
+        try:
+            self.own_fd(hfd, "~", self.uid, 0o1770)
+            self.placeholders(hfd, "~", files=("CLAUDE.md", *PH_FILES), dirs=(".agents", ".gemini", ".codex", ".opencode"))
+            allowed = {".claude", ".claude.json", *HOME_DOTFILES, "CLAUDE.md", *PH_FILES, ".agents", ".gemini", ".codex",
+                       ".opencode", *([self.org_name] if self.org_name else [])}
+            for e in list(os.scandir(hfd)):
+                if e.name not in allowed:
+                    self.guard(f"~/{e.name}", self.aside, hfd, e.name, f"~/{e.name}", "not part of the sealed home")
+            for n in HOME_DOTFILES:                    # root-owned minimal dotfiles (never the swarm's)
+                tpl = self.home_template / n if self.home_template else None
+                if tpl and tpl.is_file():
+                    data = tpl.read_bytes()
+                    st = self.lst(hfd, n)
+                    cur = None
+                    if st is not None and stat.S_ISREG(st.st_mode) and st.st_uid == self.uid and st.st_nlink == 1:
+                        try:
+                            fd = os.open(n, O_FILE, dir_fd=hfd)
+                            with os.fdopen(fd, "rb") as f:
+                                cur = f.read()
+                        except OSError:
+                            cur = None
+                    if cur != data and not self.check:
+                        self.guard(f"~/{n}", self.replace_file, hfd, n, f"~/{n}", self.uid, 0o644, data, journal=None)
+                    elif cur != data:
+                        note("not_sealed", f"~/{n}")
+                    else:
+                        self.guard(f"~/{n}", self.seal_file, hfd, n, f"~/{n}", self.uid, 0o644)
+                elif self.lst(hfd, n) is not None:
+                    self.guard(f"~/{n}", self.seal_file, hfd, n, f"~/{n}", self.uid, 0o644)
+            if not self.seal_file(hfd, ".claude.json", "~/.claude.json", self.uid, 0o644) and not self.lst(hfd, ".claude.json"):
+                self.create_file(hfd, ".claude.json", "~/.claude.json", self.uid, 0o644, b"{}\n")
+            cfd = self.open_dir(hfd, ".claude", "~/.claude", self.uid, 0o750, create=True)
+            if cfd is None:
+                return
+            try:
+                for e in list(os.scandir(cfd)):
+                    r = f"~/.claude/{e.name}"
+                    if e.name == "settings.json":
+                        self.guard(r, self.seal_file, cfd, e.name, r, self.uid, 0o644)
+                    else:     # CLAUDE.md, agents/, commands/, skills/, hooks, plugins/, session-env/, shell-snapshots/ ...
+                        self.guard(r, self.aside, cfd, e.name, r, "not root-owned Claude Code settings")
+            finally:
+                os.close(cfd)
+        finally:
+            os.close(hfd)
+
+    def close(self):
+        if self._aside_fd is not None:
+            os.close(self._aside_fd)
+
+
+def seal(org, root_uid, gid, swarm_uid, check=False):
+    """Call form of the earlier version (kept for the audit's attack script): seal the team folder only."""
+    s = Sealer(root_uid, gid, swarm_uid, os.environ.get("BOX_SEAL_ASIDE", "/var/lib/box-seal/aside"), check)
+    try:
+        s.seal_org(Path(os.path.abspath(org)))
+    finally:
+        s.close()
+
+
+def edit(org: Path, rel: str, s: Sealer) -> int:
+    p = Path(rel)
+    ok = (rel == "CLAUDE.md" or (len(p.parts) == 2 and p.parts[0] == "handbook" and p.name.endswith(".md"))
+          or (len(p.parts) == 3 and p.parts[0] == "roles" and SLUG.match(p.parts[1]) and p.name in ("CLAUDE.md", "role.json")))
+    if not ok or ".." in p.parts:
+        print("edit: path must be CLAUDE.md, handbook/<file>.md or roles/<slug>/CLAUDE.md|role.json", file=sys.stderr); return 2
+    fd = s.open_chain(org)
+    try:
+        for comp in p.parts[:-1]:                     # every component: a real folder, owned by root, opened no-follow
+            nfd = os.open(comp, O_DIR, dir_fd=fd)
+            os.close(fd); fd = nfd
+            st = os.fstat(fd)
+            if st.st_uid != s.uid:
+                print(f"edit: {comp} is not sealed (owner {st.st_uid}); run 'standing-seal' first", file=sys.stderr); return 2
+        st = s.lst(fd, p.name)
+        if st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+            print("edit: the file is a link or hard-linked; run 'standing-seal' first", file=sys.stderr); return 2
+        cur = b""
+        if st is not None:
+            rfd = os.open(p.name, O_FILE, dir_fd=fd)
+            with os.fdopen(rfd, "rb") as f:
+                cur = f.read()
+        with tempfile.NamedTemporaryFile("wb", suffix=p.suffix, delete=False) as t:
+            t.write(cur); tmp = t.name
+        rc = subprocess.call([os.environ.get("EDITOR", "vi"), tmp])
+        new = Path(tmp).read_bytes(); os.unlink(tmp)
+        if rc != 0:
+            print("edit: editor exited with an error; nothing changed", file=sys.stderr); return rc
+        if p.name == "role.json":
+            try:
+                json.loads(new)
+            except ValueError:
+                print("edit: role.json is not valid JSON; nothing changed", file=sys.stderr); return 2
+        tname = f".{p.name}.edit-{secrets.token_hex(6)}"
+        wfd = os.open(tname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640, dir_fd=fd)
+        try:
+            os.write(wfd, new); os.fchown(wfd, s.uid, s.gid); os.fchmod(wfd, 0o640)
+        finally:
+            os.close(wfd)
+        os.rename(tname, p.name, src_dir_fd=fd, dst_dir_fd=fd)
+        s.journal(rel, new, "edit")
+        print(f"edit: {rel} updated (root:swarm 0640) and recorded in the journal")
+        return 0
+    finally:
+        os.close(fd)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", nargs="?", default="seal", choices=["seal", "edit", "check", "populate"])
+    ap.add_argument("path", nargs="?")
+    ap.add_argument("--org", default=os.environ.get("BOX_ORG", "/home/swarm/team"))
+    ap.add_argument("--home", default=None, help="the swarm's home (also seal ~/.claude and ~/.claude.json)")
+    ap.add_argument("--templates", default=None, help="role templates, to restore a rules file that had to be moved aside")
+    ap.add_argument("--aside", default="/var/lib/box-seal/aside")
+    ap.add_argument("--stage", default=None)
+    ap.add_argument("--journal", default=None, help="default: <aside>/../journal/edits.jsonl")
+    ap.add_argument("--home-template", default=None, help="root-owned minimal dotfiles for the swarm's home")
+    ap.add_argument("--roles", default="")
+    ap.add_argument("--swarm-user", default="swarm")
+    ap.add_argument("--owner-uid", type=int, default=0, help="owner of sealed files (root; tests use their own uid)")
+    a = ap.parse_args()
+    try:
+        sw = pwd.getpwnam(a.swarm_user); swarm_uid, gid = sw.pw_uid, sw.pw_gid
+    except KeyError:
+        swarm_uid, gid = os.getuid(), os.getgid()
+    if a.cmd == "populate" and not a.stage:
+        print("populate needs --stage", file=sys.stderr); return 2
+    s = Sealer(a.owner_uid, gid, swarm_uid, a.aside, check=(a.cmd == "check"), templates=a.templates,
+               stage=a.stage if a.cmd == "populate" else None, preload=[x for x in a.roles.split(",") if x],
+               journal=a.journal, home_template=a.home_template, org_name=Path(os.path.abspath(a.org)).name)
+    try:
+        if a.cmd == "edit":
+            return edit(Path(os.path.abspath(a.org)), a.path or "", s)
+        if a.home:                                # the home first: then nothing above the team folder is the swarm's
+            s.seal_home(Path(os.path.abspath(a.home)))
+        s.seal_org(Path(os.path.abspath(a.org)))
+    except SealError as e:
+        print(json.dumps({"event": "refused", "why": str(e)})); return 3
+    finally:
+        s.close()
+    for r in report:
+        print(json.dumps(r))
+    if any(r["event"] == "error" for r in report):
+        return 4
+    return 1 if a.cmd == "check" and any(r["event"] != "sealed" for r in report) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

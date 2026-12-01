@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Claude Code hook on the helper (sub-agent) launch tool. Wired in /home/swarm/.claude/settings.json:
+PreToolUse  -> `subagent-gate pre`   allow or deny the launch, record it
+PostToolUse -> `subagent-gate post`  record the helper's return (frees a slot)
+
+A launch is allowed only when its prompt carries the `Plan: <id> unit <u>` line of a registered, open plan,
+(in reference mode) contains that unit's brief verbatim, runs in the foreground, comes from the parent (not
+from inside a helper), and keeps the number of running helpers within the box's cap. Every attempt is logged
+to team/logs/subagent_launches.jsonl; the dispatcher compares that log with the run's own session log."""
+import fcntl, json, os, re, stat, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ORG = Path(os.environ.get("BOX_ORG", "/home/swarm/team"))
+HARNESS = Path(os.environ.get("BOX_HARNESS_CONFIG", "/etc/box/harness.json"))
+LOG = ORG / "logs" / "subagent_launches.jsonl"
+ACTIVE = ORG / "state" / "subagent_active"
+LOCK_WAIT_S = float(os.environ.get("BOX_SUBAGENT_LOCK_WAIT_S", "3"))
+PLAN_RE = re.compile(r"^Plan: (p_[0-9TZ]+_[0-9a-f]{6}) unit ([a-z0-9][a-z0-9-]{0,30})\s*$", re.M)
+_EV = {}
+
+
+def harness():
+    """Box default, overridable per role: {"arm":..,"width_cap":..,"roles":{"analyst":{"arm":..,"width_cap":..}}}"""
+    try:
+        h = json.loads(HARNESS.read_text())
+    except Exception:
+        h = {}
+    r = (h.get("roles") or {}).get(os.environ.get("BOX_ROLE") or "", {})
+    return {"arm": r.get("arm", h.get("arm", "reference")), "width_cap": int(r.get("width_cap", h.get("width_cap", 8)))}
+
+
+class NotRegular(Exception):
+    """A state file the hook needs is not a regular file (e.g. replaced by a FIFO): the launch cannot be checked."""
+
+
+# Every file this hook touches lives in folders the agents can write, so each is opened without blocking and without
+# following links, and must be a regular file: a FIFO or device put in its place makes the hook deny, never hang.
+def open_regular(path, flags, mode=0o600):
+    try:
+        fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW, mode)
+    except OSError as e:
+        if e.errno in (6, 40):          # ENXIO (FIFO without reader), ELOOP (symlink)
+            raise NotRegular(str(path))
+        raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise NotRegular(str(path))
+    return fd
+
+
+def read_regular(path):
+    fd = open_regular(path, os.O_RDONLY)
+    try:
+        out = []
+        while True:
+            b = os.read(fd, 1 << 16)
+            if not b:
+                return b"".join(out).decode("utf-8", "replace")
+            out.append(b)
+    finally:
+        os.close(fd)
+
+
+def write_regular(path, text):
+    tmp = Path(path).with_name(f".{Path(path).name}.{os.getpid()}.tmp")
+    fd = open_regular(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def log(entry):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "wall_id": os.environ.get("BOX_WALL_ID"),
+             "request_id": os.environ.get("BOX_REQUEST_ID"), "role": os.environ.get("BOX_ROLE"), **entry}
+    fd = open_regular(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+    try:
+        os.write(fd, (json.dumps(entry) + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def deny(base, reason):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                             "permissionDecisionReason": reason}}), flush=True)
+    try:
+        log({**base, "decision": "deny", "reason": reason})
+    except Exception:
+        pass
+    return 0
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "pre"
+    try:
+        ev = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        ev = {}
+    _EV.update(ev)
+    if ev.get("tool_name") not in ("Agent", "Task"):
+        return 0
+    inp = ev.get("tool_input") or {}
+    sid = str(ev.get("session_id") or "nosession")
+    tuid = str(ev.get("tool_use_id") or "")
+    prompt = str(inp.get("prompt") or "")
+    m = PLAN_RE.search(prompt)
+    base = {"event": mode, "session_id": sid, "tool_use_id": tuid, "plan": m.group(1) if m else None,
+            "unit": m.group(2) if m else None, "subagent_type": inp.get("subagent_type"),
+            "background": bool(inp.get("run_in_background")), "prompt_chars": len(prompt)}
+    ACTIVE.mkdir(parents=True, exist_ok=True)
+    af = ACTIVE / f"{re.sub(r'[^A-Za-z0-9_-]', '_', sid)}.json"
+    with os.fdopen(open_regular(ACTIVE / ".lock", os.O_RDWR | os.O_CREAT), "r+b") as lk:
+        # Bounded wait: the lock file sits in a folder the agents can write, so a held lock must not hang the hook
+        # into Claude Code's hook timeout (which would let the launch through unrecorded). Busy = deny, said plainly.
+        deadline = time.time() + LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    if mode == "post":
+                        log({**base, "decision": "returned_unrecorded", "reason": "launch registry lock busy"})
+                        return 0
+                    return deny(base, "The helper launch registry is busy (its lock is held), so this launch cannot be "
+                                      "checked. Try again shortly, or do this part yourself.")
+                time.sleep(0.1)
+        try:
+            active = json.loads(read_regular(af))
+        except NotRegular:
+            raise
+        except Exception:
+            active = {}
+        if mode == "post":
+            active.pop(tuid, None)
+            write_regular(af, json.dumps(active))
+            log({**base, "decision": "returned"})
+            return 0
+        h = harness()
+        base["arm"], base["width_cap"] = h["arm"], h["width_cap"]
+        if h["arm"] == "single":
+            return deny(base, "Helpers are switched off for this run. Do the work yourself in this conversation.")
+        if ev.get("agent_id") or ev.get("parent_tool_use_id"):
+            return deny(base, "Helpers cannot launch helpers of their own. Do this part yourself and report it in your return.")
+        if base["background"]:
+            return deny(base, "Run helpers in the foreground (run_in_background false) so you can check their work before you finish.")
+        if not m:
+            return deny(base, "Register a plan first (see /home/swarm/team/handbook/splitting-work.md): `work-plan new <plan.json>`, then pass "
+                              "`work-plan brief <plan-id> <unit>` output verbatim as the helper's prompt.")
+        pdir = ORG / "plans" / m.group(1)
+        try:
+            plan = json.loads(read_regular(pdir / "plan.json"))
+        except Exception:
+            return deny(base, f"No registered plan {m.group(1)}. Run `work-plan new <plan.json>` first.")
+        unit = next((u for u in plan["units"] if u["id"] == m.group(2)), None)
+        if not unit:
+            return deny(base, f"Plan {m.group(1)} has no unit {m.group(2)}.")
+        if plan.get("status") != "OPEN":
+            return deny(base, f"Plan {m.group(1)} is already joined. Re-issue the unit (`work-plan reissue`) or register a new plan.")
+        if h["arm"] == "reference":
+            bf = pdir / "briefs" / f"{unit['id']}.v{unit.get('reference_version', 1)}.md"
+            try:
+                brief = read_regular(bf).strip()
+            except Exception:
+                brief = None
+            if not brief or brief not in prompt:
+                return deny(base, f"Pass the unit's brief verbatim: the prompt must contain the full output of "
+                                  f"`work-plan brief {m.group(1)} {unit['id']}` (you may add context before or after it).")
+        if any(v.get("plan") == m.group(1) and v.get("unit") == unit["id"] for v in active.values()):
+            return deny(base, f"Unit {unit['id']} is already running.")
+        if len(active) >= h["width_cap"]:
+            return deny(base, f"{len(active)} helpers are already running; this box allows {h['width_cap']} at once. "
+                              "Wait for them to return, then launch the next wave.")
+        active[tuid or f"t{time.time()}"] = {"plan": m.group(1), "unit": unit["id"], "at": time.time()}
+        write_regular(af, json.dumps(active))
+        log({**base, "decision": "allow", "running_after": len(active)})
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        # A launch is allowed only by a positive decision: on any hook error the launch is denied (fail closed), so a
+        # malformed plan file or a crafted prompt cannot turn a crash into an unchecked helper. Returns (post) pass.
+        try:
+            log({"event": "hook_error", "error": str(e)[:300]})
+        except Exception:
+            pass
+        if (sys.argv[1] if len(sys.argv) > 1 else "pre") == "pre" and _EV.get("tool_name") in ("Agent", "Task"):
+            why = ("A file the helper launch check needs is not a regular file (it may have been replaced), so this "
+                   "launch cannot be checked; do this part yourself." if isinstance(e, NotRegular)
+                   else "The helper launch check failed; do this part yourself.")
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                     "permissionDecisionReason": why}}))
+        sys.exit(0)

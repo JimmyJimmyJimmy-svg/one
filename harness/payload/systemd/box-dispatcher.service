@@ -1,0 +1,24 @@
+[Unit]
+Description=seedling dispatcher (coordinator + sub-roots)
+After=network-online.target box-keyproxy.service
+Wants=network-online.target box-keyproxy.service
+
+[Service]
+User=swarm
+Group=boxshare
+EnvironmentFile=/etc/box/swarm.env
+WorkingDirectory=/home/swarm/team
+# no folder the swarm can write is on PATH (Claude Code is run from BOX_CLAUDE_BIN, a root-owned path)
+Environment=PATH=/opt/box/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 /opt/box/dispatcher/box_dispatcher.py
+UMask=0007
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=60
+NoNewPrivileges=yes
+InaccessiblePaths=/var/lib/box-mcp /var/lib/boxsync /etc/box/mcp.env /var/lib/box-keyproxy /etc/box/keyproxy.env -/etc/box/keyproxy-provider-keys.env -/etc/box/keyproxy-providers.json
+MemoryMax=80%
+
+[Install]
+WantedBy=multi-user.target

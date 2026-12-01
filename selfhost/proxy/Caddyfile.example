@@ -1,0 +1,13 @@
+# HTTPS in front of One with Caddy (https://caddyserver.com). Caddy gets and renews the certificate itself.
+# 1. Point your domain's DNS at this server; open ports 80 and 443.
+# 2. Replace one.example.com, keep the port in step with ONE_PORT, set ONE_APP_URL=https://one.example.com
+#    in the env file, and restart one.service.
+# 3. Copy to /etc/caddy/Caddyfile (or import it from there) and reload Caddy.
+
+one.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:3177 {
+		# Live updates stream from the server: send every chunk at once.
+		flush_interval -1
+	}
+}

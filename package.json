@@ -1,0 +1,29 @@
+{
+  "name": "one",
+  "private": true,
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.34.9",
+  "scripts": {
+    "dev": "pnpm --filter @one/web dev",
+    "build": "pnpm --filter @one/web build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && node scripts/check-modules.mjs && node scripts/check-contract-frozen.mjs",
+    "check:modules": "node scripts/check-modules.mjs",
+    "test": "node --test --experimental-strip-types 'packages/core/test/*.test.ts' 'packages/*/src/**/__tests__/*.test.ts' 'packages/*/src/**/test/*.test.ts' 'packages/*/test/*.test.ts' 'packages/core/src/billing.test.ts'",
+    "db:migrate": "node --env-file-if-exists=.env.local scripts/migrate.mjs",
+    "db:check": "node --env-file-if-exists=.env.local scripts/migrate.mjs --check-only",
+    "db:seed": "node scripts/seed.mjs",
+    "test:isolation": "node scripts/test-isolation.mjs",
+    "e2e": "playwright test",
+    "dev:module": "node scripts/dev-module.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1",
+    "postgres": "^3.4.9",
+    "react": "19.1.10",
+    "react-dom": "19.1.10",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.0"
+  }
+}

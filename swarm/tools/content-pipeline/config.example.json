@@ -1,0 +1,15 @@
+{
+ "_note": "Copy to $CONTENT_DIR/pipeline.config.json. Every key is optional; defaults are in gates/lib.mjs (DEFAULTS).",
+ "ourProductId": "one",
+ "ownSiteHosts": ["www.example.com"],
+ "internalWords": ["sub-?roots?", "binders?", "hodge", "B_(th|cx|leak)", "anti_binder", "F-CT-\\d+", "F-DRIFT-\\d+", "SA-\\d+", "SW-\\d+"],
+ "internalPhrases": ["content pipeline", "our pipeline", "agent team", "our agents"],
+ "notPublishedFactId": null,
+ "productNumberAllow": [{"pattern": "\\d+%", "factId": "OF-ai-01"}],
+ "soonAllowed": [],
+ "forbiddenStatusWording": ["available now", "live now", "is live", "used by", "trusted by", "customers love", "rated"],
+ "maskTerms": ["crm", "accounting", "invoicing", "inventory"],
+ "forbiddenSourceHosts": ["forbes.com", "pcmag.com", "techradar.com", "zapier.com", "chatgpt.com", "perplexity.ai", "wikipedia.org"],
+ "reviewHosts": ["g2.com", "capterra.com", "trustradius.com", "trustpilot.com"],
+ "forumHosts": ["reddit.com", "news.ycombinator.com", "stackoverflow.com"]
+}

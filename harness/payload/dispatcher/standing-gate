@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse hook on file tools (Write/Edit/MultiEdit/NotebookEdit), wired in root-owned managed settings.
+
+Standing files (the shared rules CLAUDE.md, the handbook, every role's CLAUDE.md and role.json) are loaded into every
+run. They do not change while a request is in flight: a lesson learned now goes into the role's NOTES.md, which is
+append-only (add new lines at the end; do not rewrite or delete earlier ones). Helpers (sub-agents) do not write
+NOTES.md at all; they report lessons in their return and the parent appends them.
+The dispatcher also hash-checks standing files before and after each run, which catches edits made any other way.
+
+Allow-list: inside the team folder a file tool may write ONLY a role's NOTES.md (append-only); everything else
+there (standing files, plans, walls, logs, state, and any new file such as CLAUDE.local.md or .claude/ settings that
+Claude Code would load into later runs) is denied. Outside it, files Claude Code loads as instructions or settings
+(CLAUDE.md, CLAUDE.local.md, anything under a .claude/ folder, .mcp.json) are denied except in the client's outputs
+and uploads. This hook only sees file tools; a shell command can still write, which the dispatcher's hash check and
+the file permissions have to catch. On any internal error the hook denies a file-tool call instead of allowing it."""
+import json, os, sys
+from pathlib import Path
+
+ORG = Path(os.environ.get("BOX_ORG", "/home/swarm/team")).resolve()
+SHARE = Path(os.environ.get("BOX_SHARE", "/srv/box")).resolve()
+CLIENT_DIRS = (SHARE / "outputs", SHARE / "uploads")
+INSTRUCTION_NAMES = {"CLAUDE.md", "CLAUDE.local.md", ".mcp.json"}
+FILE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
+_EV = {}
+
+
+def deny(reason):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                             "permissionDecisionReason": reason}}))
+    return 0
+
+
+def _under(p: Path, base: Path) -> bool:
+    try:
+        p.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+def kind(p: Path):
+    rp = p.resolve()          # follows symlinks: a link that points into the team folder is judged by its target
+    if _under(rp, ORG):
+        parts = rp.relative_to(ORG).parts
+        if rp == ORG / "CLAUDE.md" or (parts and parts[0] == "handbook"):
+            return "standing"
+        if len(parts) == 3 and parts[0] == "roles" and parts[2] in ("CLAUDE.md", "role.json"):
+            return "standing"
+        if len(parts) == 3 and parts[0] == "roles" and parts[2] == "NOTES.md":
+            return "notes"
+        return "org_other"    # allow-list: nothing else in the team folder is writable with a file tool
+    if any(_under(rp, d.resolve()) for d in CLIENT_DIRS):
+        return None
+    if rp.name in INSTRUCTION_NAMES or ".claude" in rp.parts:
+        return "instructions"
+    return None
+
+
+def main():
+    try:
+        ev = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return 0
+    _EV.update(ev)
+    tool = ev.get("tool_name")
+    if tool not in FILE_TOOLS:
+        return 0
+    inp = ev.get("tool_input") or {}
+    path = inp.get("file_path") or inp.get("notebook_path")
+    if not path:
+        return 0
+    p = Path(path) if os.path.isabs(path) else Path(ev.get("cwd") or ".") / path
+    k = kind(p)
+    if k == "standing":
+        return deny("This file holds standing instructions loaded into every run; it does not change while a request is "
+                    "in flight. Put the lesson in your NOTES.md (append a line at the end) instead.")
+    if k == "org_other":
+        return deny("In the swarm's own folder you can only append to your NOTES.md with file tools. Put working files "
+                    "(plans, drafts, scratch) in /tmp or under /srv/box/outputs/<project>/, and deliverables under outputs.")
+    if k == "instructions":
+        return deny("This is an instruction or settings file that would change how later runs behave; it can only be "
+                    "written inside the client's outputs. Put lessons in your NOTES.md.")
+    if k != "notes":
+        return 0
+    if ev.get("agent_id") or ev.get("parent_tool_use_id"):
+        return deny("Helpers do not write NOTES.md. Report the lesson in your return; the parent appends it.")
+    try:
+        cur = p.read_text(errors="replace")
+    except OSError:
+        cur = ""
+    if tool == "Write":
+        new = str(inp.get("content") or "")
+        if cur and not new.startswith(cur):
+            return deny("NOTES.md is append-only: keep every existing line and add new ones at the end.")
+        return 0
+    edits = inp.get("edits") if tool == "MultiEdit" else [inp]
+    for e in edits or []:
+        old, new = str(e.get("old_string") or ""), str(e.get("new_string") or "")
+        if not new.startswith(old) or e.get("replace_all"):
+            return deny("NOTES.md is append-only: an edit may only add text after the text it matches.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        # fail closed for file tools (a crafted path must not turn a hook error into an allow); other tools pass
+        if _EV.get("tool_name") in FILE_TOOLS:
+            deny("The file-write check could not run on this path; write somewhere else (outputs or /tmp).")
+        sys.exit(0)

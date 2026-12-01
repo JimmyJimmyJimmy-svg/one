@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""spawn-subroot <new-slug> "<title>" "<one-line description>"  — role instructions (CLAUDE.md body) on stdin.
+
+Creates a new specialist role as a CHILD of the calling role (growth). Use it when a
+body of work is large and long-lived enough to deserve its own specialist with its own
+memory (e.g. one per product, pipeline or client-of-the-operator), then `delegate` to it.
+
+Bounds (the swarm's growth rule: each role coordinates at most a handful of
+children, and trees stay shallow so every role can keep its whole area in mind):
+  depth below the coordinator <= BOX_MAX_DEPTH (default 3); children per role <= BOX_MAX_CHILDREN (default 5).
+If you are at a bound, restructure (give the work to an existing child, or merge roles)
+instead of piling on.
+"""
+import json, os, re, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ORG = Path(os.environ.get("BOX_ORG", "/home/swarm/team"))
+MAX_DEPTH = int(os.environ.get("BOX_MAX_DEPTH", "3"))
+MAX_CHILDREN = int(os.environ.get("BOX_MAX_CHILDREN", "5"))
+RESERVED = {"coordinator", "operator", "system"}
+
+
+def die(msg):
+    print(f"spawn-subroot: {msg}", file=sys.stderr); sys.exit(2)
+
+
+def meta(slug):
+    try:
+        m = json.loads((ORG / "roles" / slug / "role.json").read_text())
+    except Exception:
+        m = {}
+    m.setdefault("parent", None if slug == "coordinator" else "coordinator")
+    return m
+
+
+me = os.environ.get("BOX_ROLE")
+if not me:
+    die("must be run inside a swarm task")
+if len(sys.argv) < 4:
+    die('usage: spawn-subroot <new-slug> "<title>" "<description>"  (CLAUDE.md body on stdin)')
+slug, title, desc = sys.argv[1], sys.argv[2][:80], sys.argv[3][:300]
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", slug) or slug in RESERVED:
+    die("slug must be lowercase letters, digits and dashes (2-41 chars)")
+if (ORG / "roles" / slug).exists():
+    die(f"a role named '{slug}' already exists")
+depth, cur = 0, me
+while cur and cur != "coordinator" and depth < 10:
+    cur = meta(cur).get("parent"); depth += 1
+if depth + 1 > MAX_DEPTH:
+    die(f"you are at depth {depth}; a child would exceed max depth {MAX_DEPTH}. Do the work yourself or ask your parent to restructure.")
+kids = [d.name for d in (ORG / "roles").iterdir() if (d / "CLAUDE.md").exists() and d.name != "coordinator" and meta(d.name).get("parent") == me]
+if len(kids) >= MAX_CHILDREN:
+    die(f"you already have {len(kids)} children ({', '.join(sorted(kids))}); max is {MAX_CHILDREN}. Reuse or restructure.")
+body = sys.stdin.read().strip()
+if len(body) < 200:
+    die("give the new role real instructions on stdin (purpose, what it owns, how it works, output layout) — at least a paragraph")
+d = ORG / "roles" / slug
+d.mkdir(mode=0o700)
+(d / "CLAUDE.md").write_text(f"# Role: {title}\n\n{body}\n")
+(d / "NOTES.md").write_text("# Notes (durable facts about this operator)\n\n")
+(d / "role.json").write_text(json.dumps({"slug": slug, "title": title, "description": desc, "parent": me,
+                                         "spawned_by": me, "spawned_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, indent=2))
+print(f"created role '{slug}' under '{me}' (depth {depth + 1}). Delegate to it with: delegate {slug} \"<title>\" <<'TASK' ... TASK")
